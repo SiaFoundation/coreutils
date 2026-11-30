@@ -304,6 +304,7 @@ func Serve(l *quic.Listener, s *rhp4.Server, opts ...ServeOption) {
 		}
 		defer sess.CloseWithError(0, "server closed webtransport session")
 
+		log := log.With(zap.String("peerAddress", sess.RemoteAddr().String()))
 		err = s.Serve(&webTransport{
 			sess:             sess,
 			streamMiddleware: o.streamMiddleware,
