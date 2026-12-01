@@ -103,13 +103,22 @@ func (s *Syncer) parallelSync(ctx context.Context, cs consensus.State, headers [
 		return
 	}
 
-	reqChan := make(chan Req, 128) // surely a reasonable maximum number of peers
+	// queueRequest sends each req at most twice and failed reqs are only
+	// requeued after being received, so sends to reqChan never block
+	reqChan := make(chan Req, 2*len(reqs))
 	respChan := make(chan Resp, 128)
 
 	// process results in a separate goroutine
 	resps := make([]*Resp, len(reqs))
 	finishCh := make(chan []*Resp, len(reqs))
 	errCh := make(chan error, 1)
+	// if errCh is full, an error is already pending and will be returned
+	sendErr := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	}
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -124,12 +133,12 @@ func (s *Syncer) parallelSync(ctx context.Context, cs consensus.State, headers [
 				}
 				if err != nil {
 					s.ban(r.peer, fmt.Errorf("peer sent invalid blocks: %w", err))
-					errCh <- err
+					sendErr(err)
 					return
 				}
 			}
 		}
-		errCh <- nil
+		sendErr(nil)
 	}()
 
 	// orchestrate work
@@ -179,7 +188,11 @@ func (s *Syncer) parallelSync(ctx context.Context, cs consensus.State, headers [
 					defer activeWorkers.Add(-1)
 					for req := range reqChan {
 						resp := workFn(p, req)
-						respChan <- resp
+						select {
+						case respChan <- resp:
+						case <-ctx.Done():
+							return
+						}
 						if resp.err != nil {
 							return
 						}
@@ -192,10 +205,7 @@ func (s *Syncer) parallelSync(ctx context.Context, cs consensus.State, headers [
 			// if all workers have exited and there are incomplete
 			// requests, no progress can be made
 			if activeWorkers.Load() == 0 && len(respChan) == 0 && finished < len(reqs) {
-				select {
-				case errCh <- errors.New("all peers failed to sync blocks"):
-				default:
-				}
+				sendErr(errors.New("all peers failed to sync blocks"))
 			}
 
 		case r := <-respChan:
