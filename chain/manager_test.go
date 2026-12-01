@@ -954,3 +954,34 @@ func TestSnapshotDoesNotBlockWrites(t *testing.T) {
 		t.Fatal("new snapshot tip mismatch:", snap2.TipState().Index, cm.Tip())
 	}
 }
+
+func TestBlockMedianFee(t *testing.T) {
+	n, _ := TestnetZen()
+	cs := n.GenesisState()
+
+	// a single txn filling >75% of the block determines the fee
+	v1 := types.Transaction{
+		MinerFees:     []types.Currency{types.Siacoins(1)},
+		ArbitraryData: [][]byte{make([]byte, 1_600_000)},
+	}
+	b := types.Block{Transactions: []types.Transaction{v1}}
+	if got, want := blockMedianFee(cs, b), types.Siacoins(1).Div64(cs.TransactionWeight(v1)); !got.Equals(want) {
+		t.Fatalf("v1: expected %v, got %v", want, got)
+	}
+
+	v2 := types.V2Transaction{
+		MinerFee:      types.Siacoins(1),
+		ArbitraryData: make([]byte, 1_600_000),
+	}
+	b = types.Block{V2: &types.V2BlockData{Transactions: []types.V2Transaction{v2}}}
+	if got, want := blockMedianFee(cs, b), types.Siacoins(1).Div64(cs.V2TransactionWeight(v2)); !got.Equals(want) {
+		t.Fatalf("v2: expected %v, got %v", want, got)
+	}
+
+	// a mostly empty block yields zero
+	v2.ArbitraryData = []byte{1}
+	b = types.Block{V2: &types.V2BlockData{Transactions: []types.V2Transaction{v2}}}
+	if got := blockMedianFee(cs, b); !got.IsZero() {
+		t.Fatalf("expected zero fee, got %v", got)
+	}
+}

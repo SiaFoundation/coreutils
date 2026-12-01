@@ -774,46 +774,50 @@ func (m *Manager) revalidatePool(ss StoreSnapshot) {
 	m.txpool.v2txns = v2filtered
 }
 
+// blockMedianFee returns the highest per-weight fee such that at least 75% of
+// b's max weight paid that much or more. Unused space counts as zero-fee.
+func blockMedianFee(cs consensus.State, b types.Block) types.Currency {
+	type weightedFee struct {
+		weight uint64
+		fee    types.Currency
+	}
+	var fees []weightedFee
+	for _, txn := range b.Transactions {
+		w := cs.TransactionWeight(txn)
+		fees = append(fees, weightedFee{w, txn.TotalFees().Div64(w)})
+	}
+	for _, txn := range b.V2Transactions() {
+		w := cs.V2TransactionWeight(txn)
+		fees = append(fees, weightedFee{w, txn.MinerFee.Div64(w)})
+	}
+	// account for the remaining space in the block, for which no fees were paid
+	remaining := cs.MaxBlockWeight()
+	for _, wf := range fees {
+		remaining -= wf.weight
+	}
+	fees = append(fees, weightedFee{remaining, types.ZeroCurrency})
+	sort.Slice(fees, func(i, j int) bool { return fees[i].fee.Cmp(fees[j].fee) < 0 })
+	var progress uint64
+	var i int
+	for i = range fees {
+		if progress += fees[i].weight; progress > cs.MaxBlockWeight()/4 {
+			break
+		}
+	}
+	return fees[i].fee
+}
+
 func (m *Manager) computeMedianFee(ss StoreSnapshot) types.Currency {
 	if m.txpool.medianFee != nil {
 		return *m.txpool.medianFee
 	}
 
-	calculateBlockMedianFee := func(cs consensus.State, b types.Block) types.Currency {
-		type weightedFee struct {
-			weight uint64
-			fee    types.Currency
-		}
-		var fees []weightedFee
-		for _, txn := range b.Transactions {
-			fees = append(fees, weightedFee{cs.TransactionWeight(txn), txn.TotalFees()})
-		}
-		for _, txn := range b.V2Transactions() {
-			fees = append(fees, weightedFee{cs.V2TransactionWeight(txn), txn.MinerFee})
-		}
-		// account for the remaining space in the block, for which no fees were paid
-		remaining := cs.MaxBlockWeight()
-		for _, wf := range fees {
-			remaining -= wf.weight
-		}
-		fees = append(fees, weightedFee{remaining, types.ZeroCurrency})
-		sort.Slice(fees, func(i, j int) bool { return fees[i].fee.Cmp(fees[j].fee) < 0 })
-		var progress uint64
-		var i int
-		for i = range fees {
-			// use the 75th percentile
-			if progress += fees[i].weight; progress > cs.MaxBlockWeight()/4 {
-				break
-			}
-		}
-		return fees[i].fee
-	}
 	prevFees := make([]types.Currency, 0, 10)
 	for i := uint64(0); i < 10; i++ {
 		index, ok1 := ss.BestIndex(ss.TipState().Index.Height - i)
 		b, _, cs, ok2 := blockAndParent(ss, index.ID)
 		if ok1 && ok2 {
-			prevFees = append(prevFees, calculateBlockMedianFee(cs, b))
+			prevFees = append(prevFees, blockMedianFee(cs, b))
 		}
 	}
 	sort.Slice(prevFees, func(i, j int) bool { return prevFees[i].Cmp(prevFees[j]) < 0 })
