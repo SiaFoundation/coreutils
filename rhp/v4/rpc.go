@@ -84,16 +84,27 @@ func clientErrf(format string, args ...any) error {
 	return rhp4.NewRPCError(rhp4.ErrorCodeClientError, fmt.Sprintf(format, args...))
 }
 
-// openStream dials a stream setting the default timeout if the context has no
-// deadline. The stream lifetime is tied to the context.
 // recoverPanic converts a panic, e.g. from a malicious host response, into an
 // error.
 func recoverPanic(err *error) {
 	if r := recover(); r != nil {
-		*err = fmt.Errorf("panic in RPC: %v", r)
+		*err = clientErrf("panic in RPC: %v", r)
 	}
 }
 
+// releaseInputsOnError recovers a panic and releases the funded inputs if the
+// RPC failed.
+func releaseInputsOnError(signer FormContractSigner, txn *types.V2Transaction, err *error) {
+	if r := recover(); r != nil {
+		*err = clientErrf("panic in RPC: %v", r)
+	}
+	if *err != nil {
+		signer.ReleaseInputs([]types.V2Transaction{*txn})
+	}
+}
+
+// openStream dials a stream setting the default timeout if the context has no
+// deadline. The stream lifetime is tied to the context.
 func openStream(ctx context.Context, t TransportClient, defaultTimeout time.Duration) (net.Conn, error) {
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
@@ -345,10 +356,10 @@ func rpcRefreshContract(ctx context.Context, t TransportClient, tp TxPool, signe
 	if err != nil {
 		return RPCRefreshContractResult{}, clientErr("failed to fund transaction", err)
 	}
+	defer releaseInputsOnError(signer, &renewalTxn, &err)
 
 	req.Basis, req.RenterParents, err = tp.V2TransactionSet(basis, renewalTxn)
 	if err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRefreshContractResult{}, clientErr("failed to get transaction set", err)
 	}
 	for _, si := range renewalTxn.SiacoinInputs {
@@ -366,13 +377,11 @@ func rpcRefreshContract(ctx context.Context, t TransportClient, tp TxPool, signe
 	defer s.Close()
 
 	if err := rhp4.WriteRequest(s, id, &req); err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRefreshContractResult{}, fmt.Errorf("failed to write request: %w", err)
 	}
 
 	var hostInputsResp rhp4.RPCRefreshContractResponse
 	if err := rhp4.ReadResponse(s, &hostInputsResp); err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRefreshContractResult{}, fmt.Errorf("failed to read host inputs response: %w", err)
 	}
 
@@ -382,7 +391,6 @@ func rpcRefreshContract(ctx context.Context, t TransportClient, tp TxPool, signe
 		renewalTxn.SiacoinInputs = append(renewalTxn.SiacoinInputs, si)
 		sum, overflow := hostInputSum.AddWithOverflow(si.Parent.SiacoinOutput.Value)
 		if overflow {
-			signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 			return RPCRefreshContractResult{}, clientErrf("host inputs overflow")
 		}
 		hostInputSum = sum
@@ -390,7 +398,6 @@ func rpcRefreshContract(ctx context.Context, t TransportClient, tp TxPool, signe
 
 	// verify the host added enough inputs
 	if n := hostInputSum.Cmp(hostCost); n < 0 {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRefreshContractResult{}, clientErrf("expected host to fund %v, got %v", hostCost, hostInputSum)
 	} else if n > 0 {
 		// add change output
@@ -424,45 +431,36 @@ func rpcRefreshContract(ctx context.Context, t TransportClient, tp TxPool, signe
 		renterPolicyResp.RenterSatisfiedPolicies = append(renterPolicyResp.RenterSatisfiedPolicies, si.SatisfiedPolicy)
 	}
 	if err := rhp4.WriteResponse(s, &renterPolicyResp); err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRefreshContractResult{}, fmt.Errorf("failed to write signature response: %w", err)
 	}
 
 	// read the finalized transaction set
 	var hostTransactionSetResp rhp4.RPCRefreshContractThirdResponse
 	if err := rhp4.ReadResponse(s, &hostTransactionSetResp); err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRefreshContractResult{}, fmt.Errorf("failed to read final response: %w", err)
 	}
 
 	if len(hostTransactionSetResp.TransactionSet) == 0 {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRefreshContractResult{}, clientErrf("expected at least one host transaction")
 	}
 	hostRenewalTxn := hostTransactionSetResp.TransactionSet[len(hostTransactionSetResp.TransactionSet)-1]
 	if len(hostRenewalTxn.FileContractResolutions) != 1 {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRefreshContractResult{}, clientErrf("expected exactly one resolution")
 	}
 
 	hostRenewal, ok := hostRenewalTxn.FileContractResolutions[0].Resolution.(*types.V2FileContractRenewal)
 	if !ok {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRefreshContractResult{}, clientErrf("expected renewal resolution")
 	} else if hostRenewalTxn.FileContractResolutions[0].Parent.ID != params.ContractID {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRefreshContractResult{}, clientErrf("resolution parent mismatch")
 	} else if renewalTxn.ID() != hostRenewalTxn.ID() {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRefreshContractResult{}, clientErrf("transaction ID mismatch")
 	}
 
 	// validate the host signature
 	if !existing.HostPublicKey.VerifyHash(renewalSigHash, hostRenewal.HostSignature) {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRefreshContractResult{}, clientErrf("invalid host renewal signature")
 	} else if !existing.HostPublicKey.VerifyHash(contractSigHash, hostRenewal.NewContract.HostSignature) {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRefreshContractResult{}, clientErrf("invalid host contract signature")
 	}
 	return RPCRefreshContractResult{
@@ -1142,10 +1140,10 @@ func RPCFormContract(ctx context.Context, t TransportClient, tp TxPool, signer F
 	if err != nil {
 		return RPCFormContractResult{}, clientErr("failed to fund transaction", err)
 	}
+	defer releaseInputsOnError(signer, &formationTxn, &err)
 
 	basis, formationSet, err := tp.V2TransactionSet(basis, formationTxn)
 	if err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{formationTxn})
 		return RPCFormContractResult{}, clientErr("failed to get transaction set", err)
 	}
 	formationTxn, formationSet = formationSet[len(formationSet)-1], formationSet[:len(formationSet)-1]
@@ -1157,7 +1155,6 @@ func RPCFormContract(ctx context.Context, t TransportClient, tp TxPool, signer F
 
 	s, err := openStream(ctx, t, defaultStreamTimeout)
 	if err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{formationTxn})
 		return RPCFormContractResult{}, fmt.Errorf("failed to dial stream: %w", err)
 	}
 	defer s.Close()
@@ -1171,13 +1168,11 @@ func RPCFormContract(ctx context.Context, t TransportClient, tp TxPool, signer F
 		RenterParents: formationSet,
 	}
 	if err := rhp4.WriteRequest(s, rhp4.RPCFormContractID, &req); err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{formationTxn})
 		return RPCFormContractResult{}, fmt.Errorf("failed to write request: %w", err)
 	}
 
 	var hostInputsResp rhp4.RPCFormContractResponse
 	if err := rhp4.ReadResponse(s, &hostInputsResp); err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{formationTxn})
 		return RPCFormContractResult{}, fmt.Errorf("failed to read host inputs response: %w", err)
 	}
 
@@ -1187,14 +1182,12 @@ func RPCFormContract(ctx context.Context, t TransportClient, tp TxPool, signer F
 		formationTxn.SiacoinInputs = append(formationTxn.SiacoinInputs, si)
 		sum, overflow := hostInputSum.AddWithOverflow(si.Parent.SiacoinOutput.Value)
 		if overflow {
-			signer.ReleaseInputs([]types.V2Transaction{formationTxn})
 			return RPCFormContractResult{}, clientErrf("host inputs overflow")
 		}
 		hostInputSum = sum
 	}
 
 	if n := hostInputSum.Cmp(fc.TotalCollateral); n < 0 {
-		signer.ReleaseInputs([]types.V2Transaction{formationTxn})
 		return RPCFormContractResult{}, clientErrf("expected host to fund at least %v, got %v", fc.TotalCollateral, hostInputSum)
 	} else if n > 0 {
 		// add change output
@@ -1217,24 +1210,20 @@ func RPCFormContract(ctx context.Context, t TransportClient, tp TxPool, signer F
 	}
 	// send the renter signatures
 	if err := rhp4.WriteResponse(s, &renterPolicyResp); err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{formationTxn})
 		return RPCFormContractResult{}, fmt.Errorf("failed to write signature response: %w", err)
 	}
 
 	// read the finalized transaction set
 	var hostTransactionSetResp rhp4.RPCFormContractThirdResponse
 	if err := rhp4.ReadResponse(s, &hostTransactionSetResp); err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{formationTxn})
 		return RPCFormContractResult{}, fmt.Errorf("failed to read final response: %w", err)
 	}
 
 	if len(hostTransactionSetResp.TransactionSet) == 0 {
-		signer.ReleaseInputs([]types.V2Transaction{formationTxn})
 		return RPCFormContractResult{}, clientErrf("expected at least one host transaction")
 	}
 	hostFormationTxn := hostTransactionSetResp.TransactionSet[len(hostTransactionSetResp.TransactionSet)-1]
 	if len(hostFormationTxn.FileContracts) != 1 {
-		signer.ReleaseInputs([]types.V2Transaction{formationTxn})
 		return RPCFormContractResult{}, clientErrf("expected exactly one contract")
 	}
 
@@ -1242,14 +1231,12 @@ func RPCFormContract(ctx context.Context, t TransportClient, tp TxPool, signer F
 	formationTxnID := formationTxn.ID()
 	hostFormationTxnID := hostFormationTxn.ID()
 	if formationTxnID != hostFormationTxnID {
-		signer.ReleaseInputs([]types.V2Transaction{formationTxn})
 		return RPCFormContractResult{}, clientErrf("transaction ID mismatch")
 	}
 
 	// validate the host signature
 	fc.HostSignature = hostFormationTxn.FileContracts[0].HostSignature
 	if !fc.HostPublicKey.VerifyHash(formationSigHash, fc.HostSignature) {
-		signer.ReleaseInputs([]types.V2Transaction{formationTxn})
 		return RPCFormContractResult{}, clientErrf("invalid host signature")
 	}
 
@@ -1286,10 +1273,10 @@ func RPCRenewContract(ctx context.Context, t TransportClient, tp TxPool, signer 
 	if err != nil {
 		return RPCRenewContractResult{}, clientErr("failed to fund transaction", err)
 	}
+	defer releaseInputsOnError(signer, &renewalTxn, &err)
 
 	req.Basis, req.RenterParents, err = tp.V2TransactionSet(basis, renewalTxn)
 	if err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRenewContractResult{}, clientErr("failed to get transaction set", err)
 	}
 	for _, si := range renewalTxn.SiacoinInputs {
@@ -1307,13 +1294,11 @@ func RPCRenewContract(ctx context.Context, t TransportClient, tp TxPool, signer 
 	defer s.Close()
 
 	if err := rhp4.WriteRequest(s, rhp4.RPCRenewContractID, &req); err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRenewContractResult{}, fmt.Errorf("failed to write request: %w", err)
 	}
 
 	var hostInputsResp rhp4.RPCRenewContractResponse
 	if err := rhp4.ReadResponse(s, &hostInputsResp); err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRenewContractResult{}, fmt.Errorf("failed to read host inputs response: %w", err)
 	}
 
@@ -1323,7 +1308,6 @@ func RPCRenewContract(ctx context.Context, t TransportClient, tp TxPool, signer 
 		renewalTxn.SiacoinInputs = append(renewalTxn.SiacoinInputs, si)
 		sum, overflow := hostInputSum.AddWithOverflow(si.Parent.SiacoinOutput.Value)
 		if overflow {
-			signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 			return RPCRenewContractResult{}, clientErrf("host inputs overflow")
 		}
 		hostInputSum = sum
@@ -1331,7 +1315,6 @@ func RPCRenewContract(ctx context.Context, t TransportClient, tp TxPool, signer 
 
 	// verify the host added enough inputs
 	if n := hostInputSum.Cmp(hostCost); n < 0 {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRenewContractResult{}, clientErrf("expected host to fund %v, got %v", hostCost, hostInputSum)
 	} else if n > 0 {
 		// add change output
@@ -1365,45 +1348,36 @@ func RPCRenewContract(ctx context.Context, t TransportClient, tp TxPool, signer 
 		renterPolicyResp.RenterSatisfiedPolicies = append(renterPolicyResp.RenterSatisfiedPolicies, si.SatisfiedPolicy)
 	}
 	if err := rhp4.WriteResponse(s, &renterPolicyResp); err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRenewContractResult{}, fmt.Errorf("failed to write signature response: %w", err)
 	}
 
 	// read the finalized transaction set
 	var hostTransactionSetResp rhp4.RPCRenewContractThirdResponse
 	if err := rhp4.ReadResponse(s, &hostTransactionSetResp); err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRenewContractResult{}, fmt.Errorf("failed to read final response: %w", err)
 	}
 
 	if len(hostTransactionSetResp.TransactionSet) == 0 {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRenewContractResult{}, clientErrf("expected at least one host transaction")
 	}
 	hostRenewalTxn := hostTransactionSetResp.TransactionSet[len(hostTransactionSetResp.TransactionSet)-1]
 	if len(hostRenewalTxn.FileContractResolutions) != 1 {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRenewContractResult{}, clientErrf("expected exactly one resolution")
 	}
 
 	hostRenewal, ok := hostRenewalTxn.FileContractResolutions[0].Resolution.(*types.V2FileContractRenewal)
 	if !ok {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRenewContractResult{}, clientErrf("expected renewal resolution")
 	} else if hostRenewalTxn.FileContractResolutions[0].Parent.ID != params.ContractID {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRenewContractResult{}, clientErrf("resolution parent mismatch")
 	} else if renewalTxn.ID() != hostRenewalTxn.ID() {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRenewContractResult{}, clientErrf("transaction ID mismatch")
 	}
 
 	// validate the host signature
 	if !existing.HostPublicKey.VerifyHash(renewalSigHash, hostRenewal.HostSignature) {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRenewContractResult{}, clientErrf("invalid host renewal signature")
 	} else if !existing.HostPublicKey.VerifyHash(contractSigHash, hostRenewal.NewContract.HostSignature) {
-		signer.ReleaseInputs([]types.V2Transaction{renewalTxn})
 		return RPCRenewContractResult{}, clientErrf("invalid host contract signature")
 	}
 	return RPCRenewContractResult{

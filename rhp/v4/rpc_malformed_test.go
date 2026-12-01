@@ -407,10 +407,10 @@ func TestRPCContractRejectsOverflowingHostInputs(t *testing.T) {
 	}
 	tests := []struct {
 		name string
-		call func(signer *releaseCountingSigner) error
+		call func(tc rhp4.TransportClient, signer *releaseCountingSigner) error
 	}{
-		{"form", func(signer *releaseCountingSigner) error {
-			_, err := rhp4.RPCFormContract(context.Background(), host, cm, signer, cs, prices, hostKey.PublicKey(), hostAddress, proto4.RPCFormContractParams{
+		{"form", func(tc rhp4.TransportClient, signer *releaseCountingSigner) error {
+			_, err := rhp4.RPCFormContract(context.Background(), tc, cm, signer, cs, prices, hostKey.PublicKey(), hostAddress, proto4.RPCFormContractParams{
 				RenterPublicKey: renterKey.PublicKey(),
 				RenterAddress:   w.Address(),
 				Allowance:       types.Siacoins(10),
@@ -419,8 +419,8 @@ func TestRPCContractRejectsOverflowingHostInputs(t *testing.T) {
 			})
 			return err
 		}},
-		{"renew", func(signer *releaseCountingSigner) error {
-			_, err := rhp4.RPCRenewContract(context.Background(), host, cm, signer, cs, prices, hostAddress, existing, proto4.RPCRenewContractParams{
+		{"renew", func(tc rhp4.TransportClient, signer *releaseCountingSigner) error {
+			_, err := rhp4.RPCRenewContract(context.Background(), tc, cm, signer, cs, prices, hostAddress, existing, proto4.RPCRenewContractParams{
 				ContractID:  contractID,
 				Allowance:   types.Siacoins(10),
 				Collateral:  types.Siacoins(10),
@@ -428,23 +428,33 @@ func TestRPCContractRejectsOverflowingHostInputs(t *testing.T) {
 			})
 			return err
 		}},
-		{"refresh full", func(signer *releaseCountingSigner) error {
-			_, err := rhp4.RPCRefreshContractFullRollover(context.Background(), host, cm, signer, cs, prices, hostAddress, existing, refreshParams)
+		{"refresh full", func(tc rhp4.TransportClient, signer *releaseCountingSigner) error {
+			_, err := rhp4.RPCRefreshContractFullRollover(context.Background(), tc, cm, signer, cs, prices, hostAddress, existing, refreshParams)
 			return err
 		}},
-		{"refresh partial", func(signer *releaseCountingSigner) error {
-			_, err := rhp4.RPCRefreshContractPartialRollover(context.Background(), host, cm, signer, cs, prices, hostAddress, existing, refreshParams)
+		{"refresh partial", func(tc rhp4.TransportClient, signer *releaseCountingSigner) error {
+			_, err := rhp4.RPCRefreshContractPartialRollover(context.Background(), tc, cm, signer, cs, prices, hostAddress, existing, refreshParams)
 			return err
 		}},
 	}
+	transports := []struct {
+		suffix  string
+		tc      rhp4.TransportClient
+		wantErr string
+	}{
+		{"", host, "host inputs overflow"},
+		{" panic", panicTransport{}, "panic in RPC: boom"},
+	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			signer := &releaseCountingSigner{fundAndSign: &fundAndSign{w, renterKey}}
-			assertClientError(t, tt.call(signer), "host inputs overflow")
-			if signer.released != 1 {
-				t.Fatalf("expected 1 transaction released, got %d", signer.released)
-			}
-		})
+		for _, tr := range transports {
+			t.Run(tt.name+tr.suffix, func(t *testing.T) {
+				signer := &releaseCountingSigner{fundAndSign: &fundAndSign{w, renterKey}}
+				assertClientError(t, tt.call(tr.tc, signer), tr.wantErr)
+				if signer.released != 1 {
+					t.Fatalf("expected 1 transaction released, got %d", signer.released)
+				}
+			})
+		}
 	}
 }
 
@@ -458,11 +468,7 @@ func (panicTransport) DialStream(context.Context) (net.Conn, error) {
 
 func TestRPCRecoverPanic(t *testing.T) {
 	_, err := rhp4.RPCSettings(context.Background(), panicTransport{})
-	if err == nil || !strings.Contains(err.Error(), "panic in RPC: boom") {
-		t.Fatalf("expected recovered panic, got %v", err)
-	}
+	assertClientError(t, err, "panic in RPC: boom")
 	_, err = rhp4.RPCAccountBalance(context.Background(), panicTransport{}, proto4.Account{})
-	if err == nil || !strings.Contains(err.Error(), "panic in RPC: boom") {
-		t.Fatalf("expected recovered panic, got %v", err)
-	}
+	assertClientError(t, err, "panic in RPC: boom")
 }
