@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1051,7 +1050,7 @@ func TestHeavierForkAcrossBatches(t *testing.T) {
 }
 
 // dialPeer connects to s and completes a handshake declaring netAddr and id.
-func dialPeer(t *testing.T, s *syncer.Syncer, netAddr string, id gateway.UniqueID) (net.Conn, error) {
+func dialPeer(t *testing.T, s *syncer.Syncer, netAddr string, id gateway.UniqueID) (*gateway.Transport, error) {
 	t.Helper()
 	conn, err := net.Dial("tcp", s.Addr())
 	if err != nil {
@@ -1059,12 +1058,11 @@ func dialPeer(t *testing.T, s *syncer.Syncer, netAddr string, id gateway.UniqueI
 	}
 	t.Cleanup(func() { conn.Close() })
 	_, genesis := testutil.Network()
-	_, err = gateway.Dial(conn, gateway.Header{
+	return gateway.Dial(conn, gateway.Header{
 		GenesisID:  genesis.ID(),
 		UniqueID:   id,
 		NetAddress: netAddr,
 	})
-	return conn, err
 }
 
 func waitForPeers(t *testing.T, s *syncer.Syncer, n int) {
@@ -1076,11 +1074,19 @@ func waitForPeers(t *testing.T, s *syncer.Syncer, n int) {
 	}
 }
 
-// isClosed reports whether the remote end closed conn within d.
-func isClosed(conn net.Conn, d time.Duration) bool {
-	conn.SetReadDeadline(time.Now().Add(d))
-	_, err := conn.Read(make([]byte, 1))
-	return err != nil && !errors.Is(err, os.ErrDeadlineExceeded)
+// isClosed reports whether the remote end closed tr within d.
+func isClosed(tr *gateway.Transport, d time.Duration) bool {
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := tr.AcceptStream()
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		return err != nil
+	case <-time.After(d):
+		return false
+	}
 }
 
 func TestPeersSameAddress(t *testing.T) {
@@ -1097,10 +1103,10 @@ func TestPeersSameAddress(t *testing.T) {
 	waitForPeers(t, s, len(ids))
 
 	// a repeated unique ID is rejected
-	conn, err := dialPeer(t, s, "127.0.0.1:9999", ids[0])
+	tr, err := dialPeer(t, s, "127.0.0.1:9999", ids[0])
 	if err != nil {
 		t.Fatal(err)
-	} else if !isClosed(conn, 5*time.Second) {
+	} else if !isClosed(tr, 5*time.Second) {
 		t.Fatal("expected duplicate connection to be closed")
 	} else if n := len(s.Peers()); n != len(ids) {
 		t.Fatalf("expected %d peers, got %d", len(ids), n)
@@ -1133,24 +1139,30 @@ func TestMaxInboundPeersConcurrent(t *testing.T) {
 	s, _ := newTestSyncerWithStore(t, ps, syncer.WithLogger(zaptest.NewLogger(t)), syncer.WithMaxInboundPeers(maxInbound))
 	t.Cleanup(func() { s.Close() })
 
-	conns := make([]net.Conn, dials)
+	trs := make([]*gateway.Transport, dials)
 	var wg sync.WaitGroup
 	for i := range dials {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			conns[i], _ = dialPeer(t, s, "127.0.0.1:9999", gateway.GenerateUniqueID())
+			var err error
+			if trs[i], err = dialPeer(t, s, "127.0.0.1:9999", gateway.GenerateUniqueID()); err != nil {
+				t.Error(err)
+			}
 		}()
 	}
 	wg.Wait()
 	waitForPeers(t, s, maxInbound)
 
 	var closed atomic.Int64
-	for _, conn := range conns {
+	for _, tr := range trs {
+		if tr == nil {
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if isClosed(conn, time.Second) {
+			if isClosed(tr, time.Second) {
 				closed.Add(1)
 			}
 		}()
