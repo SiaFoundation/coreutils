@@ -3,7 +3,6 @@ package syncer_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"os"
 	"sync"
@@ -75,6 +74,10 @@ func mineBlocks(t *testing.T, s *syncer.Syncer, cm *chain.Manager, n int) {
 }
 
 func newTestSyncer(t testing.TB, opts ...syncer.Option) (*syncer.Syncer, *chain.Manager) {
+	return newTestSyncerWithStore(t, testutil.NewEphemeralPeerStore(), opts...)
+}
+
+func newTestSyncerWithStore(t testing.TB, ps syncer.PeerStore, opts ...syncer.Option) (*syncer.Syncer, *chain.Manager) {
 	n, genesis := testutil.Network()
 	store, err := chain.NewDBStore(chain.NewMemDB(), n, genesis, nil)
 	if err != nil {
@@ -91,7 +94,7 @@ func newTestSyncer(t testing.TB, opts ...syncer.Option) (*syncer.Syncer, *chain.
 	})
 
 	opts = append([]syncer.Option{syncer.WithSyncInterval(100 * time.Millisecond)}, opts...)
-	s := syncer.New(l, cm, testutil.NewEphemeralPeerStore(), gateway.Header{
+	s := syncer.New(l, cm, ps, gateway.Header{
 		GenesisID:  genesis.ID(),
 		UniqueID:   gateway.GenerateUniqueID(),
 		NetAddress: l.Addr().String(),
@@ -1047,8 +1050,8 @@ func TestHeavierForkAcrossBatches(t *testing.T) {
 	waitForTip(t, cm1, fm.Manager.Tip(), "s1 did not adopt the heavier chain")
 }
 
-// dialPeer connects to s and completes a handshake declaring netAddr.
-func dialPeer(t *testing.T, s *syncer.Syncer, netAddr string) (net.Conn, error) {
+// dialPeer connects to s and completes a handshake declaring netAddr and id.
+func dialPeer(t *testing.T, s *syncer.Syncer, netAddr string, id gateway.UniqueID) (net.Conn, error) {
 	t.Helper()
 	conn, err := net.Dial("tcp", s.Addr())
 	if err != nil {
@@ -1058,7 +1061,7 @@ func dialPeer(t *testing.T, s *syncer.Syncer, netAddr string) (net.Conn, error) 
 	_, genesis := testutil.Network()
 	_, err = gateway.Dial(conn, gateway.Header{
 		GenesisID:  genesis.ID(),
-		UniqueID:   gateway.GenerateUniqueID(),
+		UniqueID:   id,
 		NetAddress: netAddr,
 	})
 	return conn, err
@@ -1073,55 +1076,89 @@ func waitForPeers(t *testing.T, s *syncer.Syncer, n int) {
 	}
 }
 
-func TestDuplicatePeerAddress(t *testing.T) {
+// isClosed reports whether the remote end closed conn within d.
+func isClosed(conn net.Conn, d time.Duration) bool {
+	conn.SetReadDeadline(time.Now().Add(d))
+	_, err := conn.Read(make([]byte, 1))
+	return err != nil && !errors.Is(err, os.ErrDeadlineExceeded)
+}
+
+func TestPeersSameAddress(t *testing.T) {
 	s, _ := newTestSyncer(t, syncer.WithLogger(zaptest.NewLogger(t)))
 	t.Cleanup(func() { s.Close() })
 
-	if _, err := dialPeer(t, s, "127.0.0.1:9999"); err != nil {
-		t.Fatal(err)
-	}
-	waitForPeers(t, s, 1)
-
-	// same address, different unique IDs
-	for range 3 {
-		conn, err := dialPeer(t, s, "127.0.0.1:9999")
-		if err != nil {
+	// distinct nodes behind the same address can all connect
+	ids := []gateway.UniqueID{gateway.GenerateUniqueID(), gateway.GenerateUniqueID(), gateway.GenerateUniqueID()}
+	for _, id := range ids {
+		if _, err := dialPeer(t, s, "127.0.0.1:9999", id); err != nil {
 			t.Fatal(err)
 		}
-		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("expected duplicate connection to be closed, got %v", err)
-		}
 	}
-	if n := len(s.Peers()); n != 1 {
-		t.Fatalf("expected 1 peer, got %d", n)
-	}
+	waitForPeers(t, s, len(ids))
 
-	// a different port from the same IP is a different peer
-	if _, err := dialPeer(t, s, "127.0.0.1:9998"); err != nil {
+	// a repeated unique ID is rejected
+	conn, err := dialPeer(t, s, "127.0.0.1:9999", ids[0])
+	if err != nil {
 		t.Fatal(err)
+	} else if !isClosed(conn, 5*time.Second) {
+		t.Fatal("expected duplicate connection to be closed")
+	} else if n := len(s.Peers()); n != len(ids) {
+		t.Fatalf("expected %d peers, got %d", len(ids), n)
 	}
-	waitForPeers(t, s, 2)
+}
+
+// barrierPeerStore blocks AddPeer until n calls have been made.
+type barrierPeerStore struct {
+	*testutil.EphemeralPeerStore
+	n       int
+	calls   atomic.Int64
+	release chan struct{}
+}
+
+func (ps *barrierPeerStore) AddPeer(addr string) error {
+	if ps.calls.Add(1) == int64(ps.n) {
+		close(ps.release)
+	}
+	select {
+	case <-ps.release:
+	case <-time.After(5 * time.Second): // don't hang if a dial failed
+	}
+	return ps.EphemeralPeerStore.AddPeer(addr)
 }
 
 func TestMaxInboundPeersConcurrent(t *testing.T) {
-	const maxInbound = 2
-	s, _ := newTestSyncer(t, syncer.WithLogger(zaptest.NewLogger(t)), syncer.WithMaxInboundPeers(maxInbound))
+	const maxInbound, dials = 2, 10
+	// hold every handshake in addPeer until all have passed allowConnect
+	ps := &barrierPeerStore{EphemeralPeerStore: testutil.NewEphemeralPeerStore(), n: dials, release: make(chan struct{})}
+	s, _ := newTestSyncerWithStore(t, ps, syncer.WithLogger(zaptest.NewLogger(t)), syncer.WithMaxInboundPeers(maxInbound))
 	t.Cleanup(func() { s.Close() })
 
-	// concurrent handshakes all pass the pre-handshake limit check
+	conns := make([]net.Conn, dials)
 	var wg sync.WaitGroup
-	for i := range 10 {
+	for i := range dials {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			dialPeer(t, s, fmt.Sprintf("127.0.0.1:%d", 10000+i))
+			conns[i], _ = dialPeer(t, s, "127.0.0.1:9999", gateway.GenerateUniqueID())
 		}()
 	}
 	wg.Wait()
-	time.Sleep(200 * time.Millisecond) // wait for peers to be added
+	waitForPeers(t, s, maxInbound)
 
-	if n := len(s.Peers()); n != maxInbound {
+	var closed atomic.Int64
+	for _, conn := range conns {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if isClosed(conn, time.Second) {
+				closed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := closed.Load(); n != dials-maxInbound {
+		t.Fatalf("expected %d rejected connections, got %d", dials-maxInbound, n)
+	} else if n := len(s.Peers()); n != maxInbound {
 		t.Fatalf("expected %d peers, got %d", maxInbound, n)
 	}
 }

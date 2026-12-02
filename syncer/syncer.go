@@ -334,7 +334,7 @@ type Syncer struct {
 
 	mu          sync.Mutex
 	peerRemoved sync.Cond // broadcasts when peer is removed from 'peers'
-	peers       map[string]*Peer
+	peers       map[gateway.UniqueID]*Peer
 	strikes     map[string]int
 
 	inflightMu     sync.Mutex
@@ -396,8 +396,8 @@ func (s *Syncer) addPeer(p *Peer) error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.peers[p.t.Addr]; exists {
-		return fmt.Errorf("already connected to a peer with address %v", p.t.Addr)
+	if _, exists := s.peers[p.t.UniqueID]; exists {
+		return errors.New("already connected to peer")
 	}
 	// recheck since allowConnect ran before the handshake
 	if p.Inbound {
@@ -405,7 +405,7 @@ func (s *Syncer) addPeer(p *Peer) error {
 			return err
 		}
 	}
-	s.peers[p.t.Addr] = p
+	s.peers[p.t.UniqueID] = p
 	return nil
 }
 
@@ -460,7 +460,7 @@ func (s *Syncer) releaseInflight(key string) {
 func (s *Syncer) runPeer(p *Peer) {
 	defer func() {
 		s.mu.Lock()
-		delete(s.peers, p.t.Addr)
+		delete(s.peers, p.t.UniqueID)
 		s.mu.Unlock()
 
 		// notify goroutines of removed peer
@@ -623,17 +623,6 @@ func (s *Syncer) checkPeerLimit(inbound bool) error {
 	return nil
 }
 
-func (s *Syncer) alreadyConnected(id gateway.UniqueID) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, p := range s.peers {
-		if p.t.UniqueID == id {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *Syncer) acceptLoop(ctx context.Context) error {
 	ctx, done, err := s.tg.AddContext(ctx)
 	if err != nil {
@@ -668,7 +657,7 @@ func (s *Syncer) acceptLoop(ctx context.Context) error {
 			}
 
 			t, err := gateway.Accept(conn, s.header)
-			if err != nil || s.alreadyConnected(t.UniqueID) {
+			if err != nil {
 				// note: most likely a timeout or other temp network error.
 				// logging is very noisy
 				return
@@ -711,13 +700,17 @@ func (s *Syncer) peerLoop(ctx context.Context) error {
 
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		connected := make(map[string]bool, len(s.peers))
+		for _, p := range s.peers {
+			connected[p.t.Addr] = true
+		}
 		for _, p := range p {
 			if err := validatePeer(p.Address); err != nil {
 				log.Debug("ignoring invalid peer address", zap.String("peer", p.Address), zap.Error(err))
 				continue
 			}
 			// TODO: don't include port in comparison
-			if _, ok := s.peers[p.Address]; !ok && time.Since(lastTried[p.Address]) > 5*time.Minute {
+			if !connected[p.Address] && time.Since(lastTried[p.Address]) > 5*time.Minute {
 				peers = append(peers, p.Address)
 			}
 		}
@@ -1084,9 +1077,6 @@ func (s *Syncer) Connect(ctx context.Context, addr string) (*Peer, error) {
 	if err != nil {
 		conn.Close()
 		return nil, err
-	} else if s.alreadyConnected(t.UniqueID) {
-		conn.Close()
-		return nil, errors.New("already connected")
 	}
 	p := &Peer{
 		t:        t,
@@ -1153,7 +1143,7 @@ func New(l net.Listener, cm ChainManager, pm PeerStore, header gateway.Header, o
 		header:  header,
 		config:  config,
 		log:     config.Logger,
-		peers:   make(map[string]*Peer),
+		peers:   make(map[gateway.UniqueID]*Peer),
 		strikes: make(map[string]int),
 		tg:      threadgroup.New(),
 
