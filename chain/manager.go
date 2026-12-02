@@ -865,8 +865,10 @@ func (m *Manager) computeParentMap() map[types.Hash256]int {
 func updateTxnProofs(txn *types.V2Transaction, updateElementProof func(*types.StateElement), numLeaves uint64) (valid bool) {
 	valid = true
 	updateProof := func(e *types.StateElement) {
-		valid = valid && e.LeafIndex < numLeaves
 		if !valid || e.LeafIndex == types.UnassignedLeafIndex {
+			return
+		} else if e.LeafIndex >= numLeaves {
+			valid = false
 			return
 		}
 		*e = e.Copy()
