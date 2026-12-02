@@ -985,3 +985,72 @@ func TestBlockMedianFee(t *testing.T) {
 		t.Fatalf("expected zero fee, got %v", got)
 	}
 }
+
+func TestPoolEphemeralParent(t *testing.T) {
+	n, genesisBlock := TestnetZen()
+	n.InitialTarget = types.BlockID{0xFF}
+	n.HardforkDevAddr.Height = 0
+	n.HardforkTax.Height = 0
+	n.HardforkStorageProof.Height = 0
+	n.HardforkOak.Height = 0
+	n.HardforkOak.FixHeight = 0
+	n.HardforkASIC.Height = 0
+	n.HardforkFoundation.Height = 0
+	n.HardforkV2.AllowHeight = 0
+
+	pk := types.GeneratePrivateKey()
+	addr := types.StandardAddress(pk.PublicKey())
+	genesisBlock.Transactions = []types.Transaction{{
+		SiacoinOutputs: []types.SiacoinOutput{{Address: addr, Value: types.Siacoins(100)}},
+	}}
+	bs := consensus.V1BlockSupplement{Transactions: make([]consensus.V1TransactionSupplement, 1)}
+	_, cau := consensus.ApplyBlock(n.GenesisState(), genesisBlock, bs, time.Time{})
+
+	store, err := NewDBStore(NewMemDB(), n, genesisBlock, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm := NewManager(store)
+	basis := cm.Tip()
+	cs := cm.TipState()
+	policy := types.SatisfiedPolicy{Policy: types.PolicyPublicKey(pk.PublicKey())}
+
+	// parent spends the genesis output, child spends the parent's output
+	parent := types.V2Transaction{
+		SiacoinInputs: []types.V2SiacoinInput{{
+			Parent:          cau.SiacoinElementDiffs()[0].SiacoinElement.Copy(),
+			SatisfiedPolicy: policy,
+		}},
+		SiacoinOutputs: []types.SiacoinOutput{{Address: addr, Value: types.Siacoins(99)}},
+		MinerFee:       types.Siacoins(1),
+	}
+	parent.SiacoinInputs[0].SatisfiedPolicy.Signatures = []types.Signature{pk.SignHash(cs.InputSigHash(parent))}
+	child := types.V2Transaction{
+		SiacoinInputs: []types.V2SiacoinInput{{
+			Parent: types.SiacoinElement{
+				ID:            parent.SiacoinOutputID(parent.ID(), 0),
+				StateElement:  types.StateElement{LeafIndex: types.UnassignedLeafIndex},
+				SiacoinOutput: parent.SiacoinOutputs[0],
+			},
+			SatisfiedPolicy: policy,
+		}},
+		MinerFee: types.Siacoins(99),
+	}
+	child.SiacoinInputs[0].SatisfiedPolicy.Signatures = []types.Signature{pk.SignHash(cs.InputSigHash(child))}
+	txns := []types.V2Transaction{parent, child}
+
+	if _, err := cm.AddV2PoolTransactions(basis, txns); err != nil {
+		t.Fatal(err)
+	}
+
+	// both transactions should survive a block that doesn't confirm them
+	mineEmptyBlocks(t, cm, 1)
+	if n := len(cm.V2PoolTransactions()); n != 2 {
+		t.Fatalf("expected 2 pool transactions, got %d", n)
+	}
+
+	// updating the set from an older basis should also work
+	if _, err := cm.UpdateV2TransactionSet(txns, basis, cm.Tip()); err != nil {
+		t.Fatal(err)
+	}
+}
