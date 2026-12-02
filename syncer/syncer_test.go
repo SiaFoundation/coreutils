@@ -3,7 +3,9 @@ package syncer_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1043,4 +1045,83 @@ func TestHeavierForkAcrossBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForTip(t, cm1, fm.Manager.Tip(), "s1 did not adopt the heavier chain")
+}
+
+// dialPeer connects to s and completes a handshake declaring netAddr.
+func dialPeer(t *testing.T, s *syncer.Syncer, netAddr string) (net.Conn, error) {
+	t.Helper()
+	conn, err := net.Dial("tcp", s.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	_, genesis := testutil.Network()
+	_, err = gateway.Dial(conn, gateway.Header{
+		GenesisID:  genesis.ID(),
+		UniqueID:   gateway.GenerateUniqueID(),
+		NetAddress: netAddr,
+	})
+	return conn, err
+}
+
+func waitForPeers(t *testing.T, s *syncer.Syncer, n int) {
+	t.Helper()
+	for start := time.Now(); len(s.Peers()) != n; time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("expected %d peers, got %d", n, len(s.Peers()))
+		}
+	}
+}
+
+func TestDuplicatePeerAddress(t *testing.T) {
+	s, _ := newTestSyncer(t, syncer.WithLogger(zaptest.NewLogger(t)))
+	t.Cleanup(func() { s.Close() })
+
+	if _, err := dialPeer(t, s, "127.0.0.1:9999"); err != nil {
+		t.Fatal(err)
+	}
+	waitForPeers(t, s, 1)
+
+	// same address, different unique IDs
+	for range 3 {
+		conn, err := dialPeer(t, s, "127.0.0.1:9999")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("expected duplicate connection to be closed, got %v", err)
+		}
+	}
+	if n := len(s.Peers()); n != 1 {
+		t.Fatalf("expected 1 peer, got %d", n)
+	}
+
+	// a different port from the same IP is a different peer
+	if _, err := dialPeer(t, s, "127.0.0.1:9998"); err != nil {
+		t.Fatal(err)
+	}
+	waitForPeers(t, s, 2)
+}
+
+func TestMaxInboundPeersConcurrent(t *testing.T) {
+	const maxInbound = 2
+	s, _ := newTestSyncer(t, syncer.WithLogger(zaptest.NewLogger(t)), syncer.WithMaxInboundPeers(maxInbound))
+	t.Cleanup(func() { s.Close() })
+
+	// concurrent handshakes all pass the pre-handshake limit check
+	var wg sync.WaitGroup
+	for i := range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dialPeer(t, s, fmt.Sprintf("127.0.0.1:%d", 10000+i))
+		}()
+	}
+	wg.Wait()
+	time.Sleep(200 * time.Millisecond) // wait for peers to be added
+
+	if n := len(s.Peers()); n != maxInbound {
+		t.Fatalf("expected %d peers, got %d", maxInbound, n)
+	}
 }

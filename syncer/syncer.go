@@ -395,8 +395,17 @@ func (s *Syncer) addPeer(p *Peer) error {
 	}
 
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.peers[p.t.Addr]; exists {
+		return fmt.Errorf("already connected to a peer with address %v", p.t.Addr)
+	}
+	// recheck since allowConnect ran before the handshake
+	if p.Inbound {
+		if err := s.checkPeerLimit(true); err != nil {
+			return err
+		}
+	}
 	s.peers[p.t.Addr] = p
-	s.mu.Unlock()
 	return nil
 }
 
@@ -591,6 +600,12 @@ func (s *Syncer) allowConnect(ctx context.Context, peer string, inbound bool) er
 			return ErrPeerBanned
 		}
 	}
+	return s.checkPeerLimit(inbound)
+}
+
+// checkPeerLimit returns an error if adding a peer would exceed the inbound or
+// outbound limit. The caller must hold s.mu.
+func (s *Syncer) checkPeerLimit(inbound bool) error {
 	var in, out int
 	for _, p := range s.peers {
 		if p.Inbound {
@@ -1079,6 +1094,7 @@ func (s *Syncer) Connect(ctx context.Context, addr string) (*Peer, error) {
 		Inbound:  false,
 	}
 	if err := s.addPeer(p); err != nil {
+		conn.Close()
 		return nil, fmt.Errorf("failed to add peer: %w", err)
 	}
 
