@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,10 +24,12 @@ type scriptedHost struct {
 	handle  func(stream net.Conn)
 }
 
-// releaseCountingSigner wraps fundAndSign and counts transactions released.
+// releaseCountingSigner wraps fundAndSign and records released transactions
+// and input IDs.
 type releaseCountingSigner struct {
 	*fundAndSign
-	released int
+	released    int
+	releasedIDs []types.SiacoinOutputID
 }
 
 func (h *scriptedHost) DialStream(context.Context) (net.Conn, error) {
@@ -43,6 +46,11 @@ func (h *scriptedHost) PeerKey() types.PublicKey { return h.hostKey.PublicKey() 
 func (h *scriptedHost) Close() error             { return nil }
 func (s *releaseCountingSigner) ReleaseInputs(txns []types.V2Transaction) {
 	s.released += len(txns)
+	for _, txn := range txns {
+		for _, sci := range txn.SiacoinInputs {
+			s.releasedIDs = append(s.releasedIDs, sci.Parent.ID)
+		}
+	}
 	s.fundAndSign.ReleaseInputs(txns)
 }
 
@@ -361,25 +369,9 @@ func TestRPCRenewRefreshRejectsMalformedTransaction(t *testing.T) {
 	}
 }
 
-func TestRPCContractRejectsOverflowingHostInputs(t *testing.T) {
-	n, genesis := testutil.V2Network()
-	hostKey, renterKey := types.GeneratePrivateKey(), types.GeneratePrivateKey()
-	cm, w := startTestNode(t, n, genesis)
-	mineAndSync(t, cm, w.Address(), int(n.MaturityDelay+20), w)
-
-	cs := cm.TipState()
-	prices := signedPrices(hostKey, cs.Index.Height)
-	hostAddress := types.Address(frand.Entropy256())
-	existing := signedContract(cs, renterKey, hostKey, 0, cs.Index.Height+50)
-	contractID := types.FileContractID(frand.Entropy256())
-
-	// each input is valid on its own, but their sum overflows
-	input := types.V2SiacoinInput{
-		Parent:          types.SiacoinElement{SiacoinOutput: types.SiacoinOutput{Value: types.MaxCurrency}},
-		SatisfiedPolicy: types.SatisfiedPolicy{Policy: types.AnyoneCanSpend()},
-	}
-	inputs := []types.V2SiacoinInput{input, input}
-	host := &scriptedHost{hostKey: hostKey, handle: func(stream net.Conn) {
+// hostInputsResponder answers form, renew and refresh requests with inputs.
+func hostInputsResponder(inputs []types.V2SiacoinInput) func(net.Conn) {
+	return func(stream net.Conn) {
 		id, err := proto4.ReadID(stream)
 		if err != nil {
 			return
@@ -398,17 +390,36 @@ func TestRPCContractRejectsOverflowingHostInputs(t *testing.T) {
 				_ = proto4.WriteResponse(stream, &proto4.RPCRefreshContractResponse{HostInputs: inputs})
 			}
 		}
-	}}
+	}
+}
 
+type contractRPC struct {
+	name string
+	call func(tc rhp4.TransportClient, signer *releaseCountingSigner) error
+}
+
+// contractRPCs starts a funded renter node and returns the host key, a signer
+// constructor and the form, renew and refresh RPCs.
+func contractRPCs(t *testing.T) (types.PrivateKey, func() *releaseCountingSigner, []contractRPC) {
+	n, genesis := testutil.V2Network()
+	hostKey, renterKey := types.GeneratePrivateKey(), types.GeneratePrivateKey()
+	cm, w := startTestNode(t, n, genesis)
+	mineAndSync(t, cm, w.Address(), int(n.MaturityDelay+20), w)
+
+	cs := cm.TipState()
+	prices := signedPrices(hostKey, cs.Index.Height)
+	hostAddress := types.Address(frand.Entropy256())
+	existing := signedContract(cs, renterKey, hostKey, 0, cs.Index.Height+50)
+	contractID := types.FileContractID(frand.Entropy256())
 	refreshParams := proto4.RPCRefreshContractParams{
 		ContractID: contractID,
 		Allowance:  types.Siacoins(10),
 		Collateral: types.Siacoins(10),
 	}
-	tests := []struct {
-		name string
-		call func(tc rhp4.TransportClient, signer *releaseCountingSigner) error
-	}{
+	newSigner := func() *releaseCountingSigner {
+		return &releaseCountingSigner{fundAndSign: &fundAndSign{w, renterKey}}
+	}
+	return hostKey, newSigner, []contractRPC{
 		{"form", func(tc rhp4.TransportClient, signer *releaseCountingSigner) error {
 			_, err := rhp4.RPCFormContract(context.Background(), tc, cm, signer, cs, prices, hostKey.PublicKey(), hostAddress, proto4.RPCFormContractParams{
 				RenterPublicKey: renterKey.PublicKey(),
@@ -437,6 +448,18 @@ func TestRPCContractRejectsOverflowingHostInputs(t *testing.T) {
 			return err
 		}},
 	}
+}
+
+func TestRPCContractRejectsOverflowingHostInputs(t *testing.T) {
+	hostKey, newSigner, rpcs := contractRPCs(t)
+
+	// each input is valid on its own, but their sum overflows
+	input := types.V2SiacoinInput{
+		Parent:          types.SiacoinElement{SiacoinOutput: types.SiacoinOutput{Value: types.MaxCurrency}},
+		SatisfiedPolicy: types.SatisfiedPolicy{Policy: types.AnyoneCanSpend()},
+	}
+	host := &scriptedHost{hostKey: hostKey, handle: hostInputsResponder([]types.V2SiacoinInput{input, input})}
+
 	transports := []struct {
 		suffix  string
 		tc      rhp4.TransportClient
@@ -445,11 +468,11 @@ func TestRPCContractRejectsOverflowingHostInputs(t *testing.T) {
 		{"", host, "host inputs overflow"},
 		{" panic", panicTransport{}, "panic in RPC: boom"},
 	}
-	for _, tt := range tests {
+	for _, rpc := range rpcs {
 		for _, tr := range transports {
-			t.Run(tt.name+tr.suffix, func(t *testing.T) {
-				signer := &releaseCountingSigner{fundAndSign: &fundAndSign{w, renterKey}}
-				assertClientError(t, tt.call(tr.tc, signer), tr.wantErr)
+			t.Run(rpc.name+tr.suffix, func(t *testing.T) {
+				signer := newSigner()
+				assertClientError(t, rpc.call(tr.tc, signer), tr.wantErr)
 				if signer.released != 1 {
 					t.Fatalf("expected 1 transaction released, got %d", signer.released)
 				}
@@ -471,4 +494,29 @@ func TestRPCRecoverPanic(t *testing.T) {
 	assertClientError(t, err, "panic in RPC: boom")
 	_, err = rhp4.RPCAccountBalance(context.Background(), panicTransport{}, proto4.Account{})
 	assertClientError(t, err, "panic in RPC: boom")
+}
+
+func TestRPCContractReleasesOnlyRenterInputs(t *testing.T) {
+	hostKey, newSigner, rpcs := contractRPCs(t)
+
+	// the host claims an unrelated UTXO, e.g. one the renter locked for
+	// another operation, and the RPC then fails
+	victim := types.SiacoinOutputID(frand.Entropy256())
+	host := &scriptedHost{hostKey: hostKey, handle: hostInputsResponder([]types.V2SiacoinInput{{
+		Parent:          types.SiacoinElement{ID: victim},
+		SatisfiedPolicy: types.SatisfiedPolicy{Policy: types.AnyoneCanSpend()},
+	}})}
+
+	for _, rpc := range rpcs {
+		t.Run(rpc.name, func(t *testing.T) {
+			signer := newSigner()
+			if err := rpc.call(host, signer); err == nil {
+				t.Fatal("expected RPC to fail")
+			} else if len(signer.releasedIDs) == 0 {
+				t.Fatal("expected renter inputs to be released")
+			} else if slices.Contains(signer.releasedIDs, victim) {
+				t.Fatal("released an input supplied by the host")
+			}
+		})
+	}
 }
