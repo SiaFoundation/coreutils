@@ -87,6 +87,60 @@ func TestSpendsElement(t *testing.T) {
 	}
 }
 
+func TestCheckV2SetWeight(t *testing.T) {
+	n, _ := TestnetZen()
+	cs := n.GenesisState()
+	spend := func(dataLen uint64) types.V2Transaction {
+		return types.V2Transaction{
+			SiacoinInputs: []types.V2SiacoinInput{{SatisfiedPolicy: types.SatisfiedPolicy{Policy: types.AnyoneCanSpend()}}},
+			ArbitraryData: make([]byte, dataLen),
+		}
+	}
+	half := cs.MaxBlockWeight() / 2
+	parent, child := spend(half), spend(half+1)
+	// same ID as parent, but padded with witness data
+	bloated := parent.DeepCopy()
+	bloated.SiacoinInputs[0].SatisfiedPolicy.Preimages = [][32]byte{}
+	for range half / 32 {
+		bloated.SiacoinInputs[0].SatisfiedPolicy.Preimages = append(bloated.SiacoinInputs[0].SatisfiedPolicy.Preimages, [32]byte{})
+	}
+	if bloated.ID() != parent.ID() {
+		t.Fatal("expected witness data to not affect the ID")
+	}
+
+	poolOf := func(txns ...types.V2Transaction) func(types.TransactionID) (types.V2Transaction, bool) {
+		return func(id types.TransactionID) (types.V2Transaction, bool) {
+			for _, txn := range txns {
+				if txn.ID() == id {
+					return txn, true
+				}
+			}
+			return types.V2Transaction{}, false
+		}
+	}
+
+	tests := []struct {
+		name    string
+		txns    []types.V2Transaction
+		pool    []types.V2Transaction
+		wantErr bool
+	}{
+		{"valid", []types.V2Transaction{spend(0), spend(1)}, nil, false},
+		{"single txn too heavy", []types.V2Transaction{spend(cs.MaxBlockWeight())}, nil, true},
+		{"set too heavy", []types.V2Transaction{parent, child}, nil, true},
+		{"parent in pool", []types.V2Transaction{parent, child}, []types.V2Transaction{parent}, false},
+		{"duplicate in pool", []types.V2Transaction{parent, parent, spend(0)}, []types.V2Transaction{parent}, true},
+		{"bloated copy of pooled parent", []types.V2Transaction{bloated, child}, []types.V2Transaction{parent}, true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := checkV2SetWeight(cs, test.txns, poolOf(test.pool...)); (err != nil) != test.wantErr {
+				t.Fatalf("checkV2SetWeight = %v, wantErr %v", err, test.wantErr)
+			}
+		})
+	}
+}
+
 // TestRevertedNoElementTransaction exercises the reverted-transaction re-add
 // path with a v2 transaction that spends no elements. The transaction is mined
 // directly into a block, bypassing pool admission, then reverted by a reorg.
