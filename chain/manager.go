@@ -914,6 +914,30 @@ func spendsElement(txn types.V2Transaction) bool {
 		len(txn.FileContractResolutions) > 0
 }
 
+// checkV2SetWeight rejects sets with duplicate transactions or whose new
+// weight can't fit in a single block. Transactions already in the pool only
+// count with the weight they add over the pooled version, since IDs don't
+// cover witness data.
+func checkV2SetWeight(cs consensus.State, txns []types.V2Transaction, pooled func(types.TransactionID) (types.V2Transaction, bool)) error {
+	var weight uint64
+	seen := make(map[types.TransactionID]bool)
+	for _, txn := range txns {
+		id := txn.ID()
+		if seen[id] {
+			return fmt.Errorf("duplicate transaction %v in set", id)
+		}
+		seen[id] = true
+		w := cs.V2TransactionWeight(txn)
+		if ptxn, ok := pooled(id); ok {
+			w -= min(w, cs.V2TransactionWeight(ptxn))
+		}
+		if weight += w; weight > cs.MaxBlockWeight() {
+			return errors.New("transaction set exceeds max block weight")
+		}
+	}
+	return nil
+}
+
 func checkEphemeralOutputs(txns []types.V2Transaction) error {
 	sces := make(map[types.SiacoinOutputID]types.SiacoinOutput)
 	for _, txn := range txns {
@@ -1332,10 +1356,13 @@ func (m *Manager) updateV2TransactionProofs(ss StoreSnapshot, txns []types.V2Tra
 		return nil, fmt.Errorf("couldn't determine reorg path from %v to %v: %w", from, to, err)
 	}
 
-	// work on a deep copy of the transactions
+	// work on a deep copy of the transactions; IDs don't depend on proofs, so
+	// compute them once
 	updated = make([]types.V2Transaction, 0, len(txns))
+	ids := make([]types.TransactionID, 0, len(txns))
 	for _, txn := range txns {
 		updated = append(updated, txn.DeepCopy())
+		ids = append(ids, txn.ID())
 	}
 	for _, index := range revert {
 		b, bs, cs, ok := blockAndParent(ss, index.ID)
@@ -1349,7 +1376,7 @@ func (m *Manager) updateV2TransactionProofs(ss StoreSnapshot, txns []types.V2Tra
 		cru := consensus.RevertBlock(cs, b, *bs)
 		for i := range updated {
 			if !updateTxnProofs(&updated[i], cru.UpdateElementProof, cs.Elements.NumLeaves) {
-				return nil, fmt.Errorf("transaction %v references element that does not exist in our chain", updated[i].ID())
+				return nil, fmt.Errorf("transaction %v references element that does not exist in our chain", ids[i])
 			}
 		}
 	}
@@ -1384,8 +1411,9 @@ func (m *Manager) updateV2TransactionProofs(ss StoreSnapshot, txns []types.V2Tra
 		}
 
 		rem := updated[:0]
+		remIDs := ids[:0]
 		for i := range updated {
-			if confirmedTxns[updated[i].ID()] {
+			if confirmedTxns[ids[i]] {
 				// remove any transactions that were confirmed in this block
 				continue
 			}
@@ -1415,11 +1443,12 @@ func (m *Manager) updateV2TransactionProofs(ss StoreSnapshot, txns []types.V2Tra
 			}
 
 			if !updateTxnProofs(&updated[i], cau.UpdateElementProof, cs.Elements.NumLeaves) {
-				return nil, fmt.Errorf("transaction %v references element that does not exist in our chain", updated[i].ID())
+				return nil, fmt.Errorf("transaction %v references element that does not exist in our chain", ids[i])
 			}
 			rem = append(rem, updated[i])
+			remIDs = append(remIDs, ids[i])
 		}
-		updated = rem
+		updated, ids = rem, remIDs
 	}
 	return
 }
@@ -1503,15 +1532,30 @@ func (m *Manager) UpdateV2TransactionSet(txns []types.V2Transaction, from, to ty
 // proofs will be updated accordingly. The original transactions are not
 // modified and none of their memory is retained.
 func (m *Manager) AddV2PoolTransactions(basis types.ChainIndex, txns []types.V2Transaction) (known bool, _ error) {
+	// cheap rejection before taking the lock
+	for _, txn := range txns {
+		if !spendsElement(txn) {
+			return false, fmt.Errorf("v2 transaction %v does not spend any elements", txn.ID())
+		}
+	}
+
 	sp, unlock := m.scratchpad()
 	defer unlock()
 	m.revalidatePool(sp)
 
-	// take ownership of Merkle proofs, and update them to the current tip
-	txns = slices.Clone(txns)
-	for i := range txns {
-		txns[i] = txns[i].DeepCopy()
+	// bound the work done by updating proofs
+	pooled := func(id types.TransactionID) (types.V2Transaction, bool) {
+		i, ok := m.txpool.indices[id]
+		if !ok || i >= len(m.txpool.v2txns) {
+			return types.V2Transaction{}, false
+		}
+		return m.txpool.v2txns[i], true
 	}
+	if err := checkV2SetWeight(sp.TipState(), txns, pooled); err != nil {
+		return false, err
+	}
+
+	// update proofs to the current tip
 	txns, err := m.updateV2TransactionProofs(sp, txns, basis, sp.TipState().Index)
 	if err != nil {
 		return false, fmt.Errorf("failed to update set basis: %w", err)
