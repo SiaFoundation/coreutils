@@ -96,14 +96,15 @@ func recoverPanic(err *error) {
 	}
 }
 
-// releaseInputsOnError recovers a panic and releases the funded inputs if the
-// RPC failed.
-func releaseInputsOnError(signer FormContractSigner, txn *types.V2Transaction, err *error) {
+// releaseInputsOnError recovers a panic and releases the renter's funded
+// inputs if the RPC failed. Host inputs must never be released, since a host
+// could list the renter's other locked UTXOs.
+func releaseInputsOnError(signer FormContractSigner, renterInputs []types.V2SiacoinInput, err *error) {
 	if r := recover(); r != nil {
 		*err = clientErrf("panic in RPC: %v", r)
 	}
 	if *err != nil {
-		signer.ReleaseInputs([]types.V2Transaction{*txn})
+		signer.ReleaseInputs([]types.V2Transaction{{SiacoinInputs: renterInputs}})
 	}
 }
 
@@ -360,7 +361,7 @@ func rpcRefreshContract(ctx context.Context, t TransportClient, tp TxPool, signe
 	if err != nil {
 		return RPCRefreshContractResult{}, clientErr("failed to fund transaction", err)
 	}
-	defer releaseInputsOnError(signer, &renewalTxn, &err)
+	defer releaseInputsOnError(signer, slices.Clone(renewalTxn.SiacoinInputs), &err)
 
 	req.Basis, req.RenterParents, err = tp.V2TransactionSet(basis, renewalTxn)
 	if err != nil {
@@ -1144,7 +1145,7 @@ func RPCFormContract(ctx context.Context, t TransportClient, tp TxPool, signer F
 	if err != nil {
 		return RPCFormContractResult{}, clientErr("failed to fund transaction", err)
 	}
-	defer releaseInputsOnError(signer, &formationTxn, &err)
+	defer releaseInputsOnError(signer, slices.Clone(formationTxn.SiacoinInputs), &err)
 
 	basis, formationSet, err := tp.V2TransactionSet(basis, formationTxn)
 	if err != nil {
@@ -1277,7 +1278,7 @@ func RPCRenewContract(ctx context.Context, t TransportClient, tp TxPool, signer 
 	if err != nil {
 		return RPCRenewContractResult{}, clientErr("failed to fund transaction", err)
 	}
-	defer releaseInputsOnError(signer, &renewalTxn, &err)
+	defer releaseInputsOnError(signer, slices.Clone(renewalTxn.SiacoinInputs), &err)
 
 	req.Basis, req.RenterParents, err = tp.V2TransactionSet(basis, renewalTxn)
 	if err != nil {
