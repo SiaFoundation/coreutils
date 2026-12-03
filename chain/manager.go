@@ -115,14 +115,12 @@ type Manager struct {
 	log *zap.Logger
 
 	txpool struct {
-		txns           []types.Transaction
-		v2txns         []types.V2Transaction
-		indices        map[types.TransactionID]int
-		ms             *consensus.MidState
-		weight         uint64
-		medianFee      *types.Currency
-		lastReverted   []types.Transaction
-		lastRevertedV2 []types.V2Transaction
+		txns      []types.Transaction
+		v2txns    []types.V2Transaction
+		indices   map[types.TransactionID]int
+		ms        *consensus.MidState
+		weight    uint64
+		medianFee *types.Currency
 	}
 
 	// guards scratchpad and txpool
@@ -433,6 +431,23 @@ func (m *Manager) revertTip(sp StoreScratchpad) error {
 	cru := consensus.RevertBlock(cs, b, *bs)
 	sp.RevertBlock(cs, cru)
 	m.revertPoolUpdate(cru, cs)
+
+	// re-add the block's txns so that subsequent applies update their proofs;
+	// skip fee-less ones (e.g. coinbase) to prevent spam
+	var txns []types.Transaction
+	for _, txn := range b.Transactions {
+		if len(txn.MinerFees) > 0 {
+			txns = append(txns, txn)
+		}
+	}
+	var v2txns []types.V2Transaction
+	for _, txn := range b.V2Transactions() {
+		if !txn.MinerFee.IsZero() {
+			v2txns = append(v2txns, txn)
+		}
+	}
+	m.txpool.txns = append(txns, m.txpool.txns...)
+	m.txpool.v2txns = append(v2txns, m.txpool.v2txns...)
 	return nil
 }
 
@@ -546,24 +561,6 @@ func (m *Manager) reorgTo(sp StoreScratchpad, index types.ChainIndex) error {
 	// invalidate txpool caches
 	m.txpool.ms = nil
 	m.txpool.medianFee = nil
-	if len(revert) > 0 {
-		b, _, _ := sp.Block(revert[0].ID)
-		m.txpool.lastReverted = m.txpool.lastReverted[:0]
-		// prevent coinbase transactions from spamming the pool
-		for _, txn := range b.Transactions {
-			if len(txn.MinerFees) == 0 {
-				continue
-			}
-			m.txpool.lastReverted = append(m.txpool.lastReverted, txn)
-		}
-		m.txpool.lastRevertedV2 = m.txpool.lastRevertedV2[:0]
-		for _, txn := range b.V2Transactions() {
-			if txn.MinerFee.IsZero() {
-				continue
-			}
-			m.txpool.lastRevertedV2 = append(m.txpool.lastRevertedV2, txn)
-		}
-	}
 	return nil
 }
 
@@ -734,7 +731,6 @@ func (m *Manager) revalidatePool(ss StoreSnapshot) {
 		delete(m.txpool.indices, txid)
 	}
 	m.txpool.ms = consensus.NewMidState(tip)
-	m.txpool.txns = append(m.txpool.txns, m.txpool.lastReverted...)
 	m.txpool.weight = 0
 	filtered := m.txpool.txns[:0]
 	for _, txn := range m.txpool.txns {
@@ -755,7 +751,6 @@ func (m *Manager) revalidatePool(ss StoreSnapshot) {
 	}
 	m.txpool.txns = filtered
 
-	m.txpool.v2txns = append(m.txpool.v2txns, m.txpool.lastRevertedV2...)
 	v2filtered := m.txpool.v2txns[:0]
 	for _, txn := range m.txpool.v2txns {
 		id := txn.ID()
@@ -946,9 +941,9 @@ func checkEphemeralOutputs(txns []types.V2Transaction) error {
 	return nil
 }
 
-func (m *Manager) revertPoolUpdate(cru consensus.RevertUpdate, cs consensus.State) {
-	// applying a block can make ephemeral elements in the txpool non-ephemeral;
-	// here, we undo that
+// revertEphemeral marks inputs spending elements created in the reverted block
+// as ephemeral again.
+func revertEphemeral(txns []types.V2Transaction, cru consensus.RevertUpdate) {
 	var uncreated map[types.Hash256]bool
 	replaceEphemeral := func(id types.Hash256, e *types.StateElement) {
 		if e.LeafIndex == types.UnassignedLeafIndex {
@@ -980,7 +975,7 @@ func (m *Manager) revertPoolUpdate(cru consensus.RevertUpdate, cs consensus.Stat
 			*e = types.StateElement{LeafIndex: types.UnassignedLeafIndex}
 		}
 	}
-	for _, txn := range m.txpool.v2txns {
+	for _, txn := range txns {
 		for i, si := range txn.SiacoinInputs {
 			replaceEphemeral(types.Hash256(si.Parent.ID), &txn.SiacoinInputs[i].Parent.StateElement)
 		}
@@ -994,6 +989,12 @@ func (m *Manager) revertPoolUpdate(cru consensus.RevertUpdate, cs consensus.Stat
 			replaceEphemeral(types.Hash256(fcr.Parent.ID), &txn.FileContractResolutions[i].Parent.StateElement)
 		}
 	}
+}
+
+func (m *Manager) revertPoolUpdate(cru consensus.RevertUpdate, cs consensus.State) {
+	// applying a block can make ephemeral elements in the txpool non-ephemeral;
+	// here, we undo that
+	revertEphemeral(m.txpool.v2txns, cru)
 
 	rem := m.txpool.v2txns[:0]
 	for _, txn := range m.txpool.v2txns {
@@ -1354,6 +1355,7 @@ func (m *Manager) updateV2TransactionProofs(ss StoreSnapshot, txns []types.V2Tra
 			return nil, fmt.Errorf("failed to overwrite expirations for block %v: %w", index, err)
 		}
 		cru := consensus.RevertBlock(cs, b, *bs)
+		revertEphemeral(updated, cru)
 		for i := range updated {
 			if !updateTxnProofs(&updated[i], cru.UpdateElementProof, cs.Elements.NumLeaves) {
 				return nil, fmt.Errorf("transaction %v references element that does not exist in our chain", updated[i].ID())

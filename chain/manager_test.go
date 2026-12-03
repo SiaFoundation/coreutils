@@ -36,6 +36,33 @@ func findBlockNonce(cs consensus.State, b *types.Block) {
 	}
 }
 
+// mineBlock mines a block containing v2txns on top of cs without adding it to
+// a manager.
+func mineBlock(snap StoreSnapshot, cs consensus.State, v2txns []types.V2Transaction) (types.Block, consensus.State) {
+	b := types.Block{
+		ParentID:  cs.Index.ID,
+		Timestamp: types.CurrentTimestamp(),
+		MinerPayouts: []types.SiacoinOutput{{
+			Value:   cs.BlockReward(),
+			Address: types.Address(frand.Entropy256()),
+		}},
+	}
+	if v2txns != nil {
+		for _, txn := range v2txns {
+			b.MinerPayouts[0].Value = b.MinerPayouts[0].Value.Add(txn.MinerFee)
+		}
+		b.V2 = &types.V2BlockData{
+			Height:       cs.Index.Height + 1,
+			Transactions: v2txns,
+			Commitment:   cs.Commitment(b.MinerPayouts[0].Address, b.Transactions, v2txns),
+		}
+	}
+	findBlockNonce(cs, &b)
+	ancestorTimestamp, _ := snap.AncestorTimestamp(b.ParentID)
+	cs, _ = consensus.ApplyBlock(cs, b, snap.SupplementTipBlock(b), ancestorTimestamp)
+	return b, cs
+}
+
 func TestSpendsElement(t *testing.T) {
 	tests := []struct {
 		name string
@@ -63,7 +90,7 @@ func TestSpendsElement(t *testing.T) {
 // TestRevertedNoElementTransaction exercises the reverted-transaction re-add
 // path with a v2 transaction that spends no elements. The transaction is mined
 // directly into a block, bypassing pool admission, then reverted by a reorg.
-// It must not re-enter the pool via lastRevertedV2.
+// It must not re-enter the pool after the revert.
 func TestRevertedNoElementTransaction(t *testing.T) {
 	n, genesisBlock := TestnetZen()
 
@@ -92,34 +119,12 @@ func TestRevertedNoElementTransaction(t *testing.T) {
 		t.Fatal("unexpected", err)
 	}
 
-	mine := func(cs consensus.State, v2txns []types.V2Transaction) (types.Block, consensus.State) {
-		b := types.Block{
-			ParentID:  cs.Index.ID,
-			Timestamp: types.CurrentTimestamp(),
-			MinerPayouts: []types.SiacoinOutput{{
-				Value:   cs.BlockReward(),
-				Address: types.Address(frand.Entropy256()),
-			}},
-		}
-		if v2txns != nil {
-			b.V2 = &types.V2BlockData{
-				Height:       cs.Index.Height + 1,
-				Transactions: v2txns,
-				Commitment:   cs.Commitment(b.MinerPayouts[0].Address, b.Transactions, v2txns),
-			}
-		}
-		findBlockNonce(cs, &b)
-		ancestorTimestamp, _ := snap.AncestorTimestamp(b.ParentID)
-		cs, _ = consensus.ApplyBlock(cs, b, snap.SupplementTipBlock(b), ancestorTimestamp)
-		return b, cs
-	}
-
 	// build a fork of two empty blocks off the genesis tip
-	fork1, forkState := mine(cm.TipState(), nil)
-	fork2, _ := mine(forkState, nil)
+	fork1, forkState := mineBlock(snap, cm.TipState(), nil)
+	fork2, _ := mineBlock(snap, forkState, nil)
 
 	// mine the transaction directly into a block; consensus accepts it
-	b, _ := mine(cm.TipState(), []types.V2Transaction{txn})
+	b, _ := mineBlock(snap, cm.TipState(), []types.V2Transaction{txn})
 	if err := cm.AddBlocks([]types.Block{b}); err != nil {
 		t.Fatal(err)
 	} else if len(cm.V2PoolTransactions()) != 0 {
@@ -1027,11 +1032,7 @@ func TestPoolEphemeralParent(t *testing.T) {
 	parent.SiacoinInputs[0].SatisfiedPolicy.Signatures = []types.Signature{pk.SignHash(cs.InputSigHash(parent))}
 	child := types.V2Transaction{
 		SiacoinInputs: []types.V2SiacoinInput{{
-			Parent: types.SiacoinElement{
-				ID:            parent.SiacoinOutputID(parent.ID(), 0),
-				StateElement:  types.StateElement{LeafIndex: types.UnassignedLeafIndex},
-				SiacoinOutput: parent.SiacoinOutputs[0],
-			},
+			Parent:          parent.EphemeralSiacoinOutput(0),
 			SatisfiedPolicy: policy,
 		}},
 		MinerFee: types.Siacoins(99),
@@ -1045,12 +1046,72 @@ func TestPoolEphemeralParent(t *testing.T) {
 
 	// both transactions should survive a block that doesn't confirm them
 	mineEmptyBlocks(t, cm, 1)
-	if n := len(cm.V2PoolTransactions()); n != 2 {
-		t.Fatalf("expected 2 pool transactions, got %d", n)
+	if len(cm.V2PoolTransactions()) != 2 {
+		t.Fatal("unexpected", len(cm.V2PoolTransactions()))
 	}
 
 	// updating the set from an older basis should also work
-	if _, err := cm.UpdateV2TransactionSet(txns, basis, cm.Tip()); err != nil {
+	updated, err := cm.UpdateV2TransactionSet(txns, basis, cm.Tip())
+	if err != nil {
 		t.Fatal(err)
+	} else if len(updated) != 2 {
+		t.Fatal("unexpected", len(updated))
+	} else if updated[1].SiacoinInputs[0].Parent.StateElement.LeafIndex != types.UnassignedLeafIndex {
+		t.Fatal("child input should still be ephemeral")
+	} else if known, err := cm.AddV2PoolTransactions(cm.Tip(), updated); err != nil {
+		t.Fatal(err)
+	} else if !known {
+		t.Fatal("expected set to be known")
+	}
+
+	// a child without its parent passes the update and is rejected by the pool
+	if orphan, err := cm.UpdateV2TransactionSet([]types.V2Transaction{child}, basis, cm.Tip()); err != nil {
+		t.Fatal(err)
+	} else if len(orphan) != 1 || orphan[0].ID() != child.ID() {
+		t.Fatal("orphan mismatch")
+	} else if orphan[0].SiacoinInputs[0].Parent.StateElement.LeafIndex != types.UnassignedLeafIndex {
+		t.Fatal("orphan input should still be ephemeral")
+	} else if _, err := cm.AddV2PoolTransactions(cm.Tip(), orphan); err == nil || !strings.Contains(err.Error(), "claims unknown ephemeral output") {
+		t.Fatal("unexpected", err)
+	}
+
+	// confirm only the parent
+	snap, release := store.Snapshot()
+	defer release()
+	cs = cm.TipState()
+	fork1, forkState := mineBlock(snap, cs, nil)
+	fork2, _ := mineBlock(snap, forkState, nil)
+	b, _ := mineBlock(snap, cs, []types.V2Transaction{updated[0]})
+	if err := cm.AddBlocks([]types.Block{b}); err != nil {
+		t.Fatal(err)
+	}
+	confirmedChild, ok := cm.V2PoolTransaction(child.ID())
+	if !ok {
+		t.Fatal("child missing after parent confirmed")
+	} else if confirmedChild.SiacoinInputs[0].Parent.StateElement.LeafIndex == types.UnassignedLeafIndex {
+		t.Fatal("child input should be confirmed")
+	} else if len(cm.V2PoolTransactions()) != 1 {
+		t.Fatal("unexpected", len(cm.V2PoolTransactions()))
+	}
+	confirmedTip := cm.Tip()
+
+	// revert the parent's block, both transactions return to the pool
+	if err := cm.AddBlocks([]types.Block{fork1, fork2}); err != nil {
+		t.Fatal(err)
+	} else if cm.Tip().ID != fork2.ID() {
+		t.Fatal("reorg failed")
+	} else if _, ok := cm.V2PoolTransaction(child.ID()); !ok {
+		t.Fatal("child missing after reorg")
+	} else if _, ok := cm.V2PoolTransaction(parent.ID()); !ok {
+		t.Fatal("parent missing after reorg")
+	}
+
+	// updating the child across the reorg makes its input ephemeral again
+	if reverted, err := cm.UpdateV2TransactionSet([]types.V2Transaction{confirmedChild}, confirmedTip, cm.Tip()); err != nil {
+		t.Fatal(err)
+	} else if len(reverted) != 1 || reverted[0].ID() != child.ID() {
+		t.Fatal("reverted mismatch")
+	} else if reverted[0].SiacoinInputs[0].Parent.StateElement.LeafIndex != types.UnassignedLeafIndex {
+		t.Fatal("child input should be ephemeral after reorg")
 	}
 }
