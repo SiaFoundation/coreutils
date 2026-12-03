@@ -386,27 +386,41 @@ func (s *Syncer) ban(p *Peer, err error) error {
 // addPeer adds a peer to the Syncer. If it returns without error it must be
 // passed to runPeer to ensure it gets removed.
 func (s *Syncer) addPeer(p *Peer) error {
-	if err := s.pm.AddPeer(p.t.Addr); err != nil {
-		return fmt.Errorf("failed to add peer: %w", err)
-	} else if err := s.pm.UpdatePeerInfo(p.t.Addr, func(info *PeerInfo) {
-		info.LastConnect = time.Now()
-	}); err != nil {
-		return fmt.Errorf("failed to update peer info: %w", err)
-	}
-
+	// reserve the slot before touching the store so rejected peers aren't stored
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if _, exists := s.peers[p.t.UniqueID]; exists {
+		s.mu.Unlock()
 		return errors.New("already connected to peer")
 	}
 	// recheck since allowConnect ran before the handshake
 	if p.Inbound {
 		if err := s.checkPeerLimit(true); err != nil {
+			s.mu.Unlock()
 			return err
 		}
 	}
 	s.peers[p.t.UniqueID] = p
+	s.mu.Unlock()
+
+	if err := s.pm.AddPeer(p.t.Addr); err != nil {
+		s.removePeer(p)
+		return fmt.Errorf("failed to add peer: %w", err)
+	} else if err := s.pm.UpdatePeerInfo(p.t.Addr, func(info *PeerInfo) {
+		info.LastConnect = time.Now()
+	}); err != nil {
+		s.removePeer(p)
+		return fmt.Errorf("failed to update peer info: %w", err)
+	}
 	return nil
+}
+
+func (s *Syncer) removePeer(p *Peer) {
+	s.mu.Lock()
+	delete(s.peers, p.t.UniqueID)
+	s.mu.Unlock()
+
+	// notify goroutines of removed peer
+	s.peerRemoved.Broadcast()
 }
 
 // subnetKey normalizes a connection's remote address to a subnet key in CIDR
@@ -458,14 +472,7 @@ func (s *Syncer) releaseInflight(key string) {
 }
 
 func (s *Syncer) runPeer(p *Peer) {
-	defer func() {
-		s.mu.Lock()
-		delete(s.peers, p.t.UniqueID)
-		s.mu.Unlock()
-
-		// notify goroutines of removed peer
-		s.peerRemoved.Broadcast()
-	}()
+	defer s.removePeer(p)
 
 	done, err := s.tg.Add()
 	if err != nil {

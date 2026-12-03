@@ -1054,9 +1054,13 @@ func dialPeer(t *testing.T, s *syncer.Syncer, netAddr string, id gateway.UniqueI
 	t.Helper()
 	conn, err := net.Dial("tcp", s.Addr())
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	t.Cleanup(func() { conn.Close() })
+	return handshake(conn, netAddr, id)
+}
+
+func handshake(conn net.Conn, netAddr string, id gateway.UniqueID) (*gateway.Transport, error) {
 	_, genesis := testutil.Network()
 	return gateway.Dial(conn, gateway.Header{
 		GenesisID:  genesis.ID(),
@@ -1113,40 +1117,49 @@ func TestPeersSameAddress(t *testing.T) {
 	}
 }
 
-// barrierPeerStore blocks AddPeer until n calls have been made.
-type barrierPeerStore struct {
+// bannedCountPeerStore counts Banned calls, which allowConnect makes once per
+// inbound connection.
+type bannedCountPeerStore struct {
 	*testutil.EphemeralPeerStore
-	n       int
-	calls   atomic.Int64
-	release chan struct{}
+	calls atomic.Int64
 }
 
-func (ps *barrierPeerStore) AddPeer(addr string) error {
-	if ps.calls.Add(1) == int64(ps.n) {
-		close(ps.release)
-	}
-	select {
-	case <-ps.release:
-	case <-time.After(5 * time.Second): // don't hang if a dial failed
-	}
-	return ps.EphemeralPeerStore.AddPeer(addr)
+func (ps *bannedCountPeerStore) Banned(addr string) (bool, error) {
+	ps.calls.Add(1)
+	return ps.EphemeralPeerStore.Banned(addr)
 }
 
 func TestMaxInboundPeersConcurrent(t *testing.T) {
 	const maxInbound, dials = 2, 10
-	// hold every handshake in addPeer until all have passed allowConnect
-	ps := &barrierPeerStore{EphemeralPeerStore: testutil.NewEphemeralPeerStore(), n: dials, release: make(chan struct{})}
+	ps := &bannedCountPeerStore{EphemeralPeerStore: testutil.NewEphemeralPeerStore()}
 	s, _ := newTestSyncerWithStore(t, ps, syncer.WithLogger(zaptest.NewLogger(t)), syncer.WithMaxInboundPeers(maxInbound))
 	t.Cleanup(func() { s.Close() })
 
+	// open every connection and let allowConnect pass for all of them before
+	// any handshake, so only the recheck in addPeer can enforce the limit
+	conns := make([]net.Conn, dials)
+	for i := range conns {
+		conn, err := net.Dial("tcp", s.Addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		conns[i] = conn
+	}
+	for start := time.Now(); ps.calls.Load() < dials; time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("expected %d allowConnect calls, got %d", dials, ps.calls.Load())
+		}
+	}
+
 	trs := make([]*gateway.Transport, dials)
 	var wg sync.WaitGroup
-	for i := range dials {
+	for i, conn := range conns {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			var err error
-			if trs[i], err = dialPeer(t, s, "127.0.0.1:9999", gateway.GenerateUniqueID()); err != nil {
+			if trs[i], err = handshake(conn, "127.0.0.1:9999", gateway.GenerateUniqueID()); err != nil {
 				t.Error(err)
 			}
 		}()
