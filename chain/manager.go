@@ -1532,11 +1532,16 @@ func (m *Manager) UpdateV2TransactionSet(txns []types.V2Transaction, from, to ty
 // proofs will be updated accordingly. The original transactions are not
 // modified and none of their memory is retained.
 func (m *Manager) AddV2PoolTransactions(basis types.ChainIndex, txns []types.V2Transaction) (known bool, _ error) {
-	// cheap rejection before taking the lock
+	// stateless checks before taking the lock
 	for _, txn := range txns {
 		if !spendsElement(txn) {
 			return false, fmt.Errorf("v2 transaction %v does not spend any elements", txn.ID())
 		}
+	}
+	if err := checkEphemeralOutputs(txns); err != nil {
+		return false, err
+	} else if err := checkFileContractRevisions(txns); err != nil {
+		return false, err
 	}
 
 	sp, unlock := m.scratchpad()
