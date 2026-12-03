@@ -864,8 +864,13 @@ func (m *Manager) computeParentMap() map[types.Hash256]int {
 
 func updateTxnProofs(txn *types.V2Transaction, updateElementProof func(*types.StateElement), numLeaves uint64) (valid bool) {
 	valid = true
-	updateProof := func(e *types.StateElement) {
-		if !valid || e.LeafIndex == types.UnassignedLeafIndex {
+	// only siacoin and siafund inputs may spend ephemeral elements; file
+	// contracts and chain indices must always exist in the accumulator
+	updateProof := func(e *types.StateElement, allowEphemeral bool) {
+		if !valid {
+			return
+		} else if e.LeafIndex == types.UnassignedLeafIndex {
+			valid = allowEphemeral
 			return
 		} else if e.LeafIndex >= numLeaves {
 			valid = false
@@ -875,18 +880,18 @@ func updateTxnProofs(txn *types.V2Transaction, updateElementProof func(*types.St
 		updateElementProof(e)
 	}
 	for i := range txn.SiacoinInputs {
-		updateProof(&txn.SiacoinInputs[i].Parent.StateElement)
+		updateProof(&txn.SiacoinInputs[i].Parent.StateElement, true)
 	}
 	for i := range txn.SiafundInputs {
-		updateProof(&txn.SiafundInputs[i].Parent.StateElement)
+		updateProof(&txn.SiafundInputs[i].Parent.StateElement, true)
 	}
 	for i := range txn.FileContractRevisions {
-		updateProof(&txn.FileContractRevisions[i].Parent.StateElement)
+		updateProof(&txn.FileContractRevisions[i].Parent.StateElement, false)
 	}
 	for i := range txn.FileContractResolutions {
-		updateProof(&txn.FileContractResolutions[i].Parent.StateElement)
+		updateProof(&txn.FileContractResolutions[i].Parent.StateElement, false)
 		if sp, ok := txn.FileContractResolutions[i].Resolution.(*types.V2StorageProof); ok {
-			updateProof(&sp.ProofIndex.StateElement)
+			updateProof(&sp.ProofIndex.StateElement, false)
 		}
 	}
 	return
