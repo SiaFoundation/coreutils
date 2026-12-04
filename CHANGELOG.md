@@ -1,3 +1,22 @@
+## 0.25.5 (2026-12-04)
+
+### Features
+
+#### Allow refreshing contracts when not accepting contracts
+
+Hosts now accept contract refreshes even when they are not accepting new contracts, since a refresh never extends a contract's duration. This lets renters fund accounts to migrate data away from hosts that are winding down. The RHP4 protocol version is bumped to 5.2.0.
+
+### Fixes
+
+- Defer recovery for a panic in client RPC methods.
+- Fixed transactions spending ephemeral outputs being dropped from the pool
+- Fixed potential deadlocks in parallel sync
+- Only release the renter's inputs when a contract RPC fails
+
+#### Bound the work done when adding v2 transaction sets to the pool
+
+Sets containing transactions that spend no elements, invalid ephemeral outputs or invalid file contract revisions are now rejected before locking the chain manager, and sets with duplicate transactions or whose new transactions exceed the max block weight are rejected before their proofs are updated.
+
 ## 0.25.4 (2026-11-25)
 
 ### Fixes
