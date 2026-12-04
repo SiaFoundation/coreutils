@@ -73,6 +73,10 @@ func mineBlocks(t *testing.T, s *syncer.Syncer, cm *chain.Manager, n int) {
 }
 
 func newTestSyncer(t testing.TB, opts ...syncer.Option) (*syncer.Syncer, *chain.Manager) {
+	return newTestSyncerWithStore(t, testutil.NewEphemeralPeerStore(), opts...)
+}
+
+func newTestSyncerWithStore(t testing.TB, ps syncer.PeerStore, opts ...syncer.Option) (*syncer.Syncer, *chain.Manager) {
 	n, genesis := testutil.Network()
 	store, err := chain.NewDBStore(chain.NewMemDB(), n, genesis, nil)
 	if err != nil {
@@ -89,7 +93,7 @@ func newTestSyncer(t testing.TB, opts ...syncer.Option) (*syncer.Syncer, *chain.
 	})
 
 	opts = append([]syncer.Option{syncer.WithSyncInterval(100 * time.Millisecond)}, opts...)
-	s := syncer.New(l, cm, testutil.NewEphemeralPeerStore(), gateway.Header{
+	s := syncer.New(l, cm, ps, gateway.Header{
 		GenesisID:  genesis.ID(),
 		UniqueID:   gateway.GenerateUniqueID(),
 		NetAddress: l.Addr().String(),
@@ -1043,4 +1047,143 @@ func TestHeavierForkAcrossBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForTip(t, cm1, fm.Manager.Tip(), "s1 did not adopt the heavier chain")
+}
+
+// dialPeer connects to s and completes a handshake declaring netAddr and id.
+func dialPeer(t *testing.T, s *syncer.Syncer, netAddr string, id gateway.UniqueID) (*gateway.Transport, error) {
+	t.Helper()
+	conn, err := net.Dial("tcp", s.Addr())
+	if err != nil {
+		return nil, err
+	}
+	t.Cleanup(func() { conn.Close() })
+	return handshake(conn, netAddr, id)
+}
+
+func handshake(conn net.Conn, netAddr string, id gateway.UniqueID) (*gateway.Transport, error) {
+	_, genesis := testutil.Network()
+	return gateway.Dial(conn, gateway.Header{
+		GenesisID:  genesis.ID(),
+		UniqueID:   id,
+		NetAddress: netAddr,
+	})
+}
+
+func waitForPeers(t *testing.T, s *syncer.Syncer, n int) {
+	t.Helper()
+	for start := time.Now(); len(s.Peers()) != n; time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("expected %d peers, got %d", n, len(s.Peers()))
+		}
+	}
+}
+
+// isClosed reports whether the remote end closed tr within d.
+func isClosed(tr *gateway.Transport, d time.Duration) bool {
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := tr.AcceptStream()
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		return err != nil
+	case <-time.After(d):
+		return false
+	}
+}
+
+func TestPeersSameAddress(t *testing.T) {
+	s, _ := newTestSyncer(t, syncer.WithLogger(zaptest.NewLogger(t)))
+	t.Cleanup(func() { s.Close() })
+
+	// distinct nodes behind the same address can all connect
+	ids := []gateway.UniqueID{gateway.GenerateUniqueID(), gateway.GenerateUniqueID(), gateway.GenerateUniqueID()}
+	for _, id := range ids {
+		if _, err := dialPeer(t, s, "127.0.0.1:9999", id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitForPeers(t, s, len(ids))
+
+	// a repeated unique ID is rejected
+	tr, err := dialPeer(t, s, "127.0.0.1:9999", ids[0])
+	if err != nil {
+		t.Fatal(err)
+	} else if !isClosed(tr, 5*time.Second) {
+		t.Fatal("expected duplicate connection to be closed")
+	} else if n := len(s.Peers()); n != len(ids) {
+		t.Fatalf("expected %d peers, got %d", len(ids), n)
+	}
+}
+
+// bannedCountPeerStore counts Banned calls, which allowConnect makes once per
+// inbound connection.
+type bannedCountPeerStore struct {
+	*testutil.EphemeralPeerStore
+	calls atomic.Int64
+}
+
+func (ps *bannedCountPeerStore) Banned(addr string) (bool, error) {
+	ps.calls.Add(1)
+	return ps.EphemeralPeerStore.Banned(addr)
+}
+
+func TestMaxInboundPeersConcurrent(t *testing.T) {
+	const maxInbound, dials = 2, 10
+	ps := &bannedCountPeerStore{EphemeralPeerStore: testutil.NewEphemeralPeerStore()}
+	s, _ := newTestSyncerWithStore(t, ps, syncer.WithLogger(zaptest.NewLogger(t)), syncer.WithMaxInboundPeers(maxInbound))
+	t.Cleanup(func() { s.Close() })
+
+	// open every connection and let allowConnect pass for all of them before
+	// any handshake, so only the recheck in addPeer can enforce the limit
+	conns := make([]net.Conn, dials)
+	for i := range conns {
+		conn, err := net.Dial("tcp", s.Addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		conns[i] = conn
+	}
+	for start := time.Now(); ps.calls.Load() < dials; time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("expected %d allowConnect calls, got %d", dials, ps.calls.Load())
+		}
+	}
+
+	trs := make([]*gateway.Transport, dials)
+	var wg sync.WaitGroup
+	for i, conn := range conns {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var err error
+			if trs[i], err = handshake(conn, "127.0.0.1:9999", gateway.GenerateUniqueID()); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	waitForPeers(t, s, maxInbound)
+
+	var closed atomic.Int64
+	for _, tr := range trs {
+		if tr == nil {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if isClosed(tr, time.Second) {
+				closed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := closed.Load(); n != dials-maxInbound {
+		t.Fatalf("expected %d rejected connections, got %d", dials-maxInbound, n)
+	} else if n := len(s.Peers()); n != maxInbound {
+		t.Fatalf("expected %d peers, got %d", maxInbound, n)
+	}
 }
