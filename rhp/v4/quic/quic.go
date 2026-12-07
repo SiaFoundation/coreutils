@@ -233,6 +233,7 @@ func Listen(conn net.PacketConn, certs CertManager) (*quic.Listener, error) {
 		MaxIncomingStreams:               maxIncomingStreams,
 		EnableStreamResetPartialDelivery: true,
 		RequireStreamCreditRelease:       true, // required by webtransport
+		InitialPacketSize:                1200,
 	})
 }
 
