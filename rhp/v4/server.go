@@ -1108,7 +1108,10 @@ func (s *Server) handleRPCRenewContract(stream net.Conn) error {
 	}
 
 	cs := s.chain.TipState()
-	renewal, usage := rhp4.RenewContract(existing, prices, settings.WalletAddress, req.Renewal)
+	renewal, usage, err := rhp4.RenewContract(existing, prices, settings.WalletAddress, req.Renewal)
+	if err != nil {
+		return err
+	}
 	renterCost, hostCost := rhp4.RenewalCost(cs, renewal, req.MinerFee)
 	renewalTxn := types.V2Transaction{
 		MinerFee: req.MinerFee,

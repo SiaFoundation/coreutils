@@ -1263,7 +1263,10 @@ func RPCFormContract(ctx context.Context, t TransportClient, tp TxPool, signer F
 func RPCRenewContract(ctx context.Context, t TransportClient, tp TxPool, signer FormContractSigner, cs consensus.State, p rhp4.HostPrices, hostAddress types.Address, existing types.V2FileContract, params rhp4.RPCRenewContractParams) (_ RPCRenewContractResult, err error) {
 	defer recoverPanic(&err)
 
-	renewal, usage := rhp4.RenewContract(existing, p, hostAddress, params)
+	renewal, usage, err := rhp4.RenewContract(existing, p, hostAddress, params)
+	if err != nil {
+		return RPCRenewContractResult{}, clientErr("invalid renewal", err)
+	}
 	renewalTxn := types.V2Transaction{
 		MinerFee: signer.RecommendedFee().Mul64(1000),
 	}

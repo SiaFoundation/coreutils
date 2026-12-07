@@ -73,6 +73,25 @@ func (fs *fundAndSign) Address() types.Address {
 	return fs.w.Address()
 }
 
+// rawRPC sends req to the host without client-side validation and returns
+// the error from reading resp.
+func rawRPC(tb testing.TB, transport rhp4.TransportClient, id types.Specifier, req, resp proto4.Object) error {
+	tb.Helper()
+
+	s, err := transport.DialStream(context.Background())
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer s.Close()
+
+	if err := s.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		tb.Fatal(err)
+	} else if err := proto4.WriteRequest(s, id, req); err != nil {
+		tb.Fatal(err)
+	}
+	return proto4.ReadResponse(s, resp)
+}
+
 // webTransportClient wraps a WebTransport session to implement rhp4.TransportClient
 type webTransportClient struct {
 	sess    *webtransport.Session
@@ -1273,16 +1292,29 @@ func TestRPCRenew(t *testing.T) {
 	t.Run("same duration", func(t *testing.T) {
 		revision := formContractUploadSector(t, types.Siacoins(100), types.Siacoins(200), types.Siacoins(25))
 
-		// renew the contract
-		_, err = rhp4.RPCRenewContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, settings.WalletAddress, revision.Revision, proto4.RPCRenewContractParams{
+		params := proto4.RPCRenewContractParams{
 			ContractID:  revision.ID,
 			Allowance:   types.Siacoins(150),
 			Collateral:  types.Siacoins(300),
 			ProofHeight: revision.Revision.ProofHeight,
-		})
+		}
+
+		// renew the contract
+		_, err = rhp4.RPCRenewContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, settings.WalletAddress, revision.Revision, params)
 		if err == nil {
 			t.Fatal(err)
-		} else if !strings.Contains(err.Error(), "renewal proof height must be greater than existing proof height") {
+		} else if !strings.Contains(err.Error(), "must be greater than existing expiration height") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		// the client rejects this before sending, so check the host directly
+		err = rawRPC(t, transport, proto4.RPCRenewContractID, &proto4.RPCRenewContractRequest{
+			Prices:   settings.Prices,
+			Renewal:  params,
+			MinerFee: types.Siacoins(1),
+			Basis:    cm.Tip(),
+		}, &proto4.RPCRenewContractResponse{})
+		if proto4.ErrorCode(err) != proto4.ErrorCodeBadRequest || !strings.Contains(err.Error(), "renewal proof height must be greater than existing proof height") {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
@@ -3799,18 +3831,7 @@ func TestRPCCurrencyOverflow(t *testing.T) {
 	assertOverflowRejected := func(t *testing.T, id types.Specifier, req, resp proto4.Object) {
 		t.Helper()
 
-		s, err := transport.DialStream(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer s.Close()
-
-		if err := s.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
-			t.Fatal(err)
-		} else if err := proto4.WriteRequest(s, id, req); err != nil {
-			t.Fatal(err)
-		}
-		err = proto4.ReadResponse(s, resp)
+		err := rawRPC(t, transport, id, req, resp)
 		if proto4.ErrorCode(err) != proto4.ErrorCodeBadRequest || !strings.Contains(err.Error(), "overflow") {
 			t.Fatalf("expected overflow bad request error, got %v", err)
 		}
