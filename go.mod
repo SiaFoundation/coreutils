@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/quic-go/quic-go v0.66.0
-	github.com/quic-go/webtransport-go v0.13.0
+	github.com/quic-go/webtransport-go v0.14.0
 	go.etcd.io/bbolt v1.5.0
 	go.sia.tech/core v0.21.9
 	go.sia.tech/mux v1.5.4
