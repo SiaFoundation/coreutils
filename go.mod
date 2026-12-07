@@ -3,7 +3,7 @@ module go.sia.tech/coreutils // v0.25.4
 go 1.26.0
 
 require (
-	github.com/quic-go/quic-go v0.66.0
+	github.com/quic-go/quic-go v0.66.1-0.20261206062329-6b89a2d7a583
 	github.com/quic-go/webtransport-go v0.14.0
 	go.etcd.io/bbolt v1.5.0
 	go.sia.tech/core v0.22.0
