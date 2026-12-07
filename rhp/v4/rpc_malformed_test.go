@@ -309,7 +309,11 @@ func TestRPCRenewRefreshRejectsMalformedTransaction(t *testing.T) {
 				} else if err := proto4.ReadResponse(stream, &sigs); err != nil {
 					return
 				}
-				renewal, _ := proto4.RenewContract(existing, req.Prices, hostAddress, req.Renewal)
+				renewal, _, err := proto4.RenewContract(existing, req.Prices, hostAddress, req.Renewal)
+				if err != nil {
+					t.Error(err)
+					return
+				}
 				signRenewal(&renewal)
 				txn := types.V2Transaction{FileContractResolutions: []types.V2FileContractResolution{{
 					Parent:     types.V2FileContractElement{ID: contractID},
