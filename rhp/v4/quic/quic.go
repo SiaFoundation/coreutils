@@ -80,6 +80,7 @@ func WithTLSConfig(fn func(*tls.Config)) ClientOption {
 
 func (s *stream) Close() error {
 	s.CancelRead(0)
+	s.ReleaseStreamCredit()
 	return s.Stream.Close()
 }
 
@@ -231,6 +232,7 @@ func Listen(conn net.PacketConn, certs CertManager) (*quic.Listener, error) {
 		MaxIdleTimeout:                   30 * time.Minute,
 		MaxIncomingStreams:               maxIncomingStreams,
 		EnableStreamResetPartialDelivery: true,
+		RequireStreamCreditRelease:       true, // required by webtransport
 	})
 }
 
