@@ -663,9 +663,9 @@ func TestMinReorgIndex(t *testing.T) {
 	n.HardforkOak.Height = 1
 	n.HardforkASIC.Height = 1
 	n.HardforkFoundation.Height = 1
-	n.HardforkV2.AllowHeight = 1
-	n.HardforkV2.RequireHeight = 1
-	n.HardforkV2.FinalCutHeight = 1
+	n.HardforkV2.AllowHeight = 1000
+	n.HardforkV2.RequireHeight = 1000
+	n.HardforkV2.FinalCutHeight = 1000
 
 	// mine to checkpoint
 	cs := n.GenesisState()
@@ -755,9 +755,9 @@ func TestReorgPathMaxLen(t *testing.T) {
 	n.HardforkOak.Height = 1
 	n.HardforkASIC.Height = 1
 	n.HardforkFoundation.Height = 1
-	n.HardforkV2.AllowHeight = 1
-	n.HardforkV2.RequireHeight = 1
-	n.HardforkV2.FinalCutHeight = 1
+	n.HardforkV2.AllowHeight = 1000
+	n.HardforkV2.RequireHeight = 1000
+	n.HardforkV2.FinalCutHeight = 1000
 	store, err := NewDBStore(NewMemDB(), n, genesisBlock, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -813,9 +813,9 @@ func TestReorgPathBogusBasisBailsFast(t *testing.T) {
 	n.HardforkOak.Height = 1
 	n.HardforkASIC.Height = 1
 	n.HardforkFoundation.Height = 1
-	n.HardforkV2.AllowHeight = 1
-	n.HardforkV2.RequireHeight = 1
-	n.HardforkV2.FinalCutHeight = 1
+	n.HardforkV2.AllowHeight = 1000
+	n.HardforkV2.RequireHeight = 1000
+	n.HardforkV2.FinalCutHeight = 1000
 	store, err := NewDBStore(NewMemDB(), n, genesisBlock, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -900,9 +900,9 @@ func TestManagerConcurrentReads(t *testing.T) {
 	n.HardforkOak.Height = 1
 	n.HardforkASIC.Height = 1
 	n.HardforkFoundation.Height = 1
-	n.HardforkV2.AllowHeight = 1
-	n.HardforkV2.RequireHeight = 1
-	n.HardforkV2.FinalCutHeight = 1
+	n.HardforkV2.AllowHeight = 1000
+	n.HardforkV2.RequireHeight = 1000
+	n.HardforkV2.FinalCutHeight = 1000
 	store, err := NewDBStore(NewMemDB(), n, genesisBlock, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -979,9 +979,9 @@ func TestSnapshotDoesNotBlockWrites(t *testing.T) {
 	n.HardforkOak.Height = 1
 	n.HardforkASIC.Height = 1
 	n.HardforkFoundation.Height = 1
-	n.HardforkV2.AllowHeight = 1
-	n.HardforkV2.RequireHeight = 1
-	n.HardforkV2.FinalCutHeight = 1
+	n.HardforkV2.AllowHeight = 1000
+	n.HardforkV2.RequireHeight = 1000
+	n.HardforkV2.FinalCutHeight = 1000
 	store, err := NewDBStore(NewMemDB(), n, genesisBlock, nil)
 	if err != nil {
 		t.Fatal(err)
