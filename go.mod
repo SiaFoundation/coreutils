@@ -6,8 +6,8 @@ require (
 	github.com/quic-go/quic-go v0.66.1-0.20261206062329-6b89a2d7a583
 	github.com/quic-go/webtransport-go v0.14.0
 	go.etcd.io/bbolt v1.5.1
-	go.sia.tech/core v0.22.1
-	go.sia.tech/mux v1.5.5
+	go.sia.tech/core v0.22.2
+	go.sia.tech/mux v1.6.0
 	go.uber.org/zap v1.28.0
 	golang.org/x/crypto v0.61.0
 	lukechampine.com/frand v1.5.1
