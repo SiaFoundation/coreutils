@@ -73,6 +73,37 @@ func (fs *fundAndSign) Address() types.Address {
 	return fs.w.Address()
 }
 
+// staleFundAndSign mines blocks after funding a transaction until the proofs of
+// the selected inputs are outdated, simulating a wallet that is behind the chain
+// manager.
+type staleFundAndSign struct {
+	*fundAndSign
+	tb   testing.TB
+	cm   *chain.Manager
+	mine func()
+}
+
+func (fs *staleFundAndSign) FundV2Transaction(txn *types.V2Transaction, amount types.Currency) (types.ChainIndex, []int, error) {
+	basis, toSign, err := fs.fundAndSign.FundV2Transaction(txn, amount)
+	if err != nil {
+		return types.ChainIndex{}, nil, err
+	}
+	for range 200 {
+		fs.mine()
+		_, set, err := fs.cm.V2TransactionSet(basis, *txn)
+		if err != nil {
+			return types.ChainIndex{}, nil, err
+		}
+		for i, si := range set[len(set)-1].SiacoinInputs {
+			if !slices.Equal(si.Parent.StateElement.MerkleProof, txn.SiacoinInputs[i].Parent.StateElement.MerkleProof) {
+				return basis, toSign, nil
+			}
+		}
+	}
+	fs.tb.Fatal("input proofs never changed")
+	return types.ChainIndex{}, nil, nil
+}
+
 // rawRPC sends req to the host without client-side validation and returns
 // the error from reading resp.
 func rawRPC(tb testing.TB, transport rhp4.TransportClient, id types.Specifier, req, resp proto4.Object) error {
@@ -1194,6 +1225,96 @@ func TestRPCRefreshFullRollover(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+	})
+}
+
+// TestRPCStaleBasis asserts that contracts can be formed, refreshed and renewed
+// when the renter's wallet is behind its chain manager.
+func TestRPCStaleBasis(t *testing.T) {
+	n, genesis := testutil.V2Network()
+	hostKey, renterKey := types.GeneratePrivateKey(), types.GeneratePrivateKey()
+	cm, w := startTestNode(t, n, genesis)
+
+	// fund the wallet
+	mineAndSync(t, cm, w.Address(), int(n.MaturityDelay+20), w)
+
+	sr := testutil.NewEphemeralSettingsReporter()
+	sr.Update(proto4.HostSettings{
+		Release:             "test",
+		AcceptingContracts:  true,
+		WalletAddress:       w.Address(),
+		MaxCollateral:       types.Siacoins(10000),
+		MaxContractDuration: 1000,
+		RemainingStorage:    100 * proto4.SectorSize,
+		TotalStorage:        100 * proto4.SectorSize,
+		Prices: proto4.HostPrices{
+			ContractPrice: types.Siacoins(1).Div64(5), // 0.2 SC
+			StoragePrice:  types.NewCurrency64(100),   // 100 H / byte / block
+			IngressPrice:  types.NewCurrency64(100),   // 100 H / byte
+			EgressPrice:   types.NewCurrency64(100),   // 100 H / byte
+			Collateral:    types.NewCurrency64(200),
+		},
+	})
+	c := testutil.NewEphemeralContractor(cm)
+	transport := testRenterHostPairSiaMux(t, hostKey, cm, w, c, sr, testutil.NewEphemeralSectorStore(), zap.NewNop())
+
+	settings, err := rhp4.RPCSettings(context.Background(), transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	signer := &fundAndSign{w, renterKey}
+	staleSigner := &staleFundAndSign{
+		fundAndSign: signer,
+		tb:          t,
+		cm:          cm,
+		mine:        func() { mineAndSync(t, cm, types.VoidAddress, 1, w, c) },
+	}
+
+	formContract := func(t *testing.T, signer rhp4.FormContractSigner) rhp4.ContractRevision {
+		t.Helper()
+
+		result, err := rhp4.RPCFormContract(context.Background(), transport, cm, signer, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
+			RenterPublicKey: renterKey.PublicKey(),
+			RenterAddress:   w.Address(),
+			Allowance:       types.Siacoins(100),
+			Collateral:      types.Siacoins(200),
+			ProofHeight:     cm.Tip().Height + 500,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mineAndSync(t, cm, types.VoidAddress, 1, w, c)
+		return result.Contract
+	}
+
+	t.Run("form", func(t *testing.T) {
+		formContract(t, staleSigner)
+	})
+
+	t.Run("refresh", func(t *testing.T) {
+		revision := formContract(t, signer)
+		if _, err := rhp4.RPCRefreshContractPartialRollover(context.Background(), transport, cm, staleSigner, cm.TipState(), settings.Prices, settings.WalletAddress, revision.Revision, proto4.RPCRefreshContractParams{
+			ContractID: revision.ID,
+			Allowance:  types.Siacoins(150),
+			Collateral: types.Siacoins(300),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mineAndSync(t, cm, types.VoidAddress, 1, w, c)
+	})
+
+	t.Run("renew", func(t *testing.T) {
+		revision := formContract(t, signer)
+		if _, err := rhp4.RPCRenewContract(context.Background(), transport, cm, staleSigner, cm.TipState(), settings.Prices, settings.WalletAddress, revision.Revision, proto4.RPCRenewContractParams{
+			ContractID:  revision.ID,
+			Allowance:   types.Siacoins(150),
+			Collateral:  types.Siacoins(300),
+			ProofHeight: revision.Revision.ProofHeight + 10,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mineAndSync(t, cm, types.VoidAddress, 1, w, c)
 	})
 }
 
