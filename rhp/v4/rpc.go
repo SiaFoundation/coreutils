@@ -367,10 +367,11 @@ func rpcRefreshContract(ctx context.Context, t TransportClient, tp TxPool, signe
 	if err != nil {
 		return RPCRefreshContractResult{}, clientErr("failed to get transaction set", err)
 	}
+	// last transaction is the renewal with updated proofs
+	renewalTxn, req.RenterParents = req.RenterParents[len(req.RenterParents)-1], req.RenterParents[:len(req.RenterParents)-1]
 	for _, si := range renewalTxn.SiacoinInputs {
 		req.RenterInputs = append(req.RenterInputs, si.Parent.Move())
 	}
-	req.RenterParents = req.RenterParents[:len(req.RenterParents)-1] // last transaction is the renewal
 
 	sigHash := req.ChallengeSigHash(existing.RevisionNumber)
 	req.ChallengeSignature = signer.SignHash(sigHash)
@@ -1287,10 +1288,11 @@ func RPCRenewContract(ctx context.Context, t TransportClient, tp TxPool, signer 
 	if err != nil {
 		return RPCRenewContractResult{}, clientErr("failed to get transaction set", err)
 	}
+	// last transaction is the renewal with updated proofs
+	renewalTxn, req.RenterParents = req.RenterParents[len(req.RenterParents)-1], req.RenterParents[:len(req.RenterParents)-1]
 	for _, si := range renewalTxn.SiacoinInputs {
 		req.RenterInputs = append(req.RenterInputs, si.Parent.Move())
 	}
-	req.RenterParents = req.RenterParents[:len(req.RenterParents)-1] // last transaction is the renewal
 
 	sigHash := req.ChallengeSigHash(existing.RevisionNumber)
 	req.ChallengeSignature = signer.SignHash(sigHash)
