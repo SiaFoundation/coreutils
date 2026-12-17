@@ -78,7 +78,6 @@ func (fs *fundAndSign) Address() types.Address {
 // manager.
 type staleFundAndSign struct {
 	*fundAndSign
-	tb   testing.TB
 	cm   *chain.Manager
 	mine func()
 }
@@ -100,8 +99,7 @@ func (fs *staleFundAndSign) FundV2Transaction(txn *types.V2Transaction, amount t
 			}
 		}
 	}
-	fs.tb.Fatal("input proofs never changed")
-	return types.ChainIndex{}, nil, nil
+	return types.ChainIndex{}, nil, errors.New("input proofs never changed")
 }
 
 // rawRPC sends req to the host without client-side validation and returns
@@ -1266,7 +1264,6 @@ func TestRPCStaleBasis(t *testing.T) {
 	signer := &fundAndSign{w, renterKey}
 	staleSigner := &staleFundAndSign{
 		fundAndSign: signer,
-		tb:          t,
 		cm:          cm,
 		mine:        func() { mineAndSync(t, cm, types.VoidAddress, 1, w, c) },
 	}
@@ -1314,7 +1311,6 @@ func TestRPCStaleBasis(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		mineAndSync(t, cm, types.VoidAddress, 1, w, c)
 	})
 }
 
