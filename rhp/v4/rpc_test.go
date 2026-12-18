@@ -1262,10 +1262,12 @@ func TestRPCStaleBasis(t *testing.T) {
 	}
 
 	signer := &fundAndSign{w, renterKey}
-	staleSigner := &staleFundAndSign{
-		fundAndSign: signer,
-		cm:          cm,
-		mine:        func() { mineAndSync(t, cm, types.VoidAddress, 1, w, c) },
+	staleSigner := func(t *testing.T) *staleFundAndSign {
+		return &staleFundAndSign{
+			fundAndSign: signer,
+			cm:          cm,
+			mine:        func() { mineAndSync(t, cm, types.VoidAddress, 1, w, c) },
+		}
 	}
 
 	formContract := func(t *testing.T, signer rhp4.FormContractSigner) rhp4.ContractRevision {
@@ -1286,12 +1288,12 @@ func TestRPCStaleBasis(t *testing.T) {
 	}
 
 	t.Run("form", func(t *testing.T) {
-		formContract(t, staleSigner)
+		formContract(t, staleSigner(t))
 	})
 
 	t.Run("refresh", func(t *testing.T) {
 		revision := formContract(t, signer)
-		if _, err := rhp4.RPCRefreshContractPartialRollover(context.Background(), transport, cm, staleSigner, cm.TipState(), settings.Prices, settings.WalletAddress, revision.Revision, proto4.RPCRefreshContractParams{
+		if _, err := rhp4.RPCRefreshContractPartialRollover(context.Background(), transport, cm, staleSigner(t), cm.TipState(), settings.Prices, settings.WalletAddress, revision.Revision, proto4.RPCRefreshContractParams{
 			ContractID: revision.ID,
 			Allowance:  types.Siacoins(150),
 			Collateral: types.Siacoins(300),
@@ -1303,7 +1305,7 @@ func TestRPCStaleBasis(t *testing.T) {
 
 	t.Run("renew", func(t *testing.T) {
 		revision := formContract(t, signer)
-		if _, err := rhp4.RPCRenewContract(context.Background(), transport, cm, staleSigner, cm.TipState(), settings.Prices, settings.WalletAddress, revision.Revision, proto4.RPCRenewContractParams{
+		if _, err := rhp4.RPCRenewContract(context.Background(), transport, cm, staleSigner(t), cm.TipState(), settings.Prices, settings.WalletAddress, revision.Revision, proto4.RPCRenewContractParams{
 			ContractID:  revision.ID,
 			Allowance:   types.Siacoins(150),
 			Collateral:  types.Siacoins(300),
