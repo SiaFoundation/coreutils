@@ -1,3 +1,9 @@
+## 0.25.8 (2026-12-18)
+
+### Fixes
+
+- Fix renewals and refreshes failing when the renter's wallet is behind its chain manager.
+
 ## 0.25.7 (2026-12-15)
 
 ### Fixes
