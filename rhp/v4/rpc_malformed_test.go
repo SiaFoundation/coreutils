@@ -260,18 +260,20 @@ func TestRPCRenewRefreshRejectsMalformedTransaction(t *testing.T) {
 	hostKey, renterKey := types.GeneratePrivateKey(), types.GeneratePrivateKey()
 	cm, w := startTestNode(t, n, genesis)
 	mineAndSync(t, cm, w.Address(), int(n.MaturityDelay+20), w)
+	hostWallet := startFundedWallet(t, n, cm, w)
+	hostOutputs, err := hostWallet.SpendableOutputs()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	cs := cm.TipState()
 	prices := signedPrices(hostKey, cs.Index.Height)
-	hostAddress := types.Address(frand.Entropy256())
+	hostAddress := hostWallet.Address()
 	existing := signedContract(cs, renterKey, hostKey, 0, cs.Index.Height+50)
 	contractID := types.FileContractID(frand.Entropy256())
 	hostInput := types.V2SiacoinInput{
-		Parent: types.SiacoinElement{
-			ID:            frand.Entropy256(),
-			SiacoinOutput: types.SiacoinOutput{Value: types.Siacoins(1000), Address: hostAddress},
-		},
-		SatisfiedPolicy: types.SatisfiedPolicy{Policy: types.AnyoneCanSpend()},
+		Parent:          hostOutputs[0],
+		SatisfiedPolicy: types.SatisfiedPolicy{Policy: hostWallet.SpendPolicy()},
 	}
 
 	// signRenewal adds valid host signatures so only the transaction checks
