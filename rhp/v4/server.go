@@ -806,9 +806,11 @@ func (s *Server) handleRPCFormContract(stream net.Conn) error {
 	// sign the transaction inputs
 	s.wallet.SignV2Inputs(&formationTxn, toSign)
 	// send the host inputs to the renter
-	hostInputsResp := rhp4.RPCFormContractResponse{
-		HostInputs: formationTxn.SiacoinInputs[len(req.RenterInputs):],
+	renterHostInputs, err := s.renterHostInputs(formationTxn.SiacoinInputs[len(req.RenterInputs):], basis, req.Basis)
+	if err != nil {
+		return err
 	}
+	hostInputsResp := rhp4.RPCFormContractResponse{HostInputs: renterHostInputs}
 	if err := rhp4.WriteResponse(stream, &hostInputsResp); err != nil {
 		return fmt.Errorf("failed to send host inputs: %w", err)
 	}
@@ -1001,9 +1003,11 @@ func (s *Server) handleRPCRefreshContract(stream net.Conn, partial bool) error {
 	}
 	s.wallet.SignV2Inputs(&renewalTxn, toSign)
 	// send the host inputs to the renter
-	hostInputsResp := rhp4.RPCRefreshContractResponse{
-		HostInputs: renewalTxn.SiacoinInputs[len(req.RenterInputs):],
+	renterHostInputs, err := s.renterHostInputs(renewalTxn.SiacoinInputs[len(req.RenterInputs):], basis, req.Basis)
+	if err != nil {
+		return err
 	}
+	hostInputsResp := rhp4.RPCRefreshContractResponse{HostInputs: renterHostInputs}
 	if err := rhp4.WriteResponse(stream, &hostInputsResp); err != nil {
 		return fmt.Errorf("failed to send host inputs: %w", err)
 	}
@@ -1189,9 +1193,11 @@ func (s *Server) handleRPCRenewContract(stream net.Conn) error {
 	}
 	s.wallet.SignV2Inputs(&renewalTxn, toSign)
 	// send the host inputs to the renter
-	hostInputsResp := rhp4.RPCRenewContractResponse{
-		HostInputs: renewalTxn.SiacoinInputs[len(req.RenterInputs):],
+	renterHostInputs, err := s.renterHostInputs(renewalTxn.SiacoinInputs[len(req.RenterInputs):], basis, req.Basis)
+	if err != nil {
+		return err
 	}
+	hostInputsResp := rhp4.RPCRenewContractResponse{HostInputs: renterHostInputs}
 	if err := rhp4.WriteResponse(stream, &hostInputsResp); err != nil {
 		return fmt.Errorf("failed to send host inputs: %w", err)
 	}
@@ -1412,6 +1418,29 @@ func (s *Server) Serve(t TransportMux, log *zap.Logger) error {
 			s.handleHostStream(stream, log)
 		}()
 	}
+}
+
+// renterHostInputs returns unsigned copies of the host's inputs with their
+// proofs updated to the renter's basis, so the renter can validate them.
+func (s *Server) renterHostInputs(inputs []types.V2SiacoinInput, basis, renterBasis types.ChainIndex) ([]types.V2SiacoinInput, error) {
+	updated, err := s.chain.UpdateV2TransactionSet([]types.V2Transaction{{SiacoinInputs: inputs}}, basis, renterBasis)
+	if err != nil {
+		return nil, errorBadRequest("failed to update host inputs from %q to %q: %v", basis, renterBasis, err)
+	}
+	return unsignedInputs(updated[0].SiacoinInputs), nil
+}
+
+// unsignedInputs returns copies of inputs with their policies but no
+// signatures.
+func unsignedInputs(inputs []types.V2SiacoinInput) []types.V2SiacoinInput {
+	unsigned := make([]types.V2SiacoinInput, len(inputs))
+	for i, sci := range inputs {
+		unsigned[i] = types.V2SiacoinInput{
+			Parent:          sci.Parent.Share(),
+			SatisfiedPolicy: types.SatisfiedPolicy{Policy: sci.SatisfiedPolicy.Policy},
+		}
+	}
+	return unsigned
 }
 
 // errorBadRequest is a helper to create an rpc BadRequest error

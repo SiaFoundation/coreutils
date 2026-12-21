@@ -108,6 +108,80 @@ func releaseInputsOnError(signer FormContractSigner, renterInputs []types.V2Siac
 	}
 }
 
+// hostBasisLeeway is the number of blocks the host's basis may be behind the
+// tip.
+const hostBasisLeeway = 6
+
+// policyKeys calls fn with every ed25519 key in p and reports whether p
+// contains an opaque policy.
+func policyKeys(p types.SpendPolicy, fn func(types.PublicKey)) (opaque bool) {
+	switch p := p.Type.(type) {
+	case types.PolicyTypePublicKey:
+		fn(types.PublicKey(p))
+	case types.PolicyTypeUnlockConditions:
+		for _, uk := range p.PublicKeys {
+			if uk.Algorithm == types.SpecifierEd25519 {
+				var pk types.PublicKey
+				copy(pk[:], uk.Key)
+				fn(pk)
+			}
+		}
+	case types.PolicyTypeThreshold:
+		for _, sp := range p.Of {
+			opaque = policyKeys(sp, fn) || opaque
+		}
+	case types.PolicyTypeOpaque:
+		return true
+	}
+	return opaque
+}
+
+// validateHostInputs returns an error if the host's inputs are not confirmed
+// outputs with a policy independent of the renter's. txn must already have the
+// renter's satisfied policies.
+func validateHostInputs(tp TxPool, tip, basis types.ChainIndex, txn types.V2Transaction, renterInputs int) error {
+	hostInputs := txn.SiacoinInputs[renterInputs:]
+	if len(hostInputs) == 0 {
+		return nil
+	}
+	// NOTE: hash preimages revealed by the renter are not checked. The single
+	// address wallet doesn't use them.
+	renterKeys := make(map[types.PublicKey]bool)
+	for _, sci := range txn.SiacoinInputs[:renterInputs] {
+		policyKeys(sci.SatisfiedPolicy.Policy, func(pk types.PublicKey) { renterKeys[pk] = true })
+	}
+
+	for i, sci := range hostInputs {
+		policy := sci.SatisfiedPolicy.Policy
+		var renterKey bool
+		// proofs of unconfirmed elements are not validated, so this check
+		// must come first
+		if sci.Parent.StateElement.LeafIndex == types.UnassignedLeafIndex {
+			return fmt.Errorf("host input %d is unconfirmed", i)
+		} else if policy.Type == nil || policy.Address() != sci.Parent.SiacoinOutput.Address {
+			return fmt.Errorf("host input %d policy does not match its address", i)
+		} else if opaque := policyKeys(policy, func(pk types.PublicKey) { renterKey = renterKey || renterKeys[pk] }); opaque || renterKey {
+			return fmt.Errorf("host input %d has an unexpected policy", i)
+		}
+	}
+
+	// the host's basis is not known, so its proofs are checked against the
+	// renter's basis and every state near the tip
+	valid := func(index types.ChainIndex) bool {
+		cs, ok := tp.State(index.ID)
+		return ok && cs.Elements.ValidateTransactionElements(types.V2Transaction{SiacoinInputs: hostInputs}) == nil
+	}
+	if valid(basis) {
+		return nil
+	}
+	for height := tip.Height - min(tip.Height, hostBasisLeeway); height <= tip.Height; height++ {
+		if index, ok := tp.BestIndex(height); ok && valid(index) {
+			return nil
+		}
+	}
+	return errors.New("host input proofs are not valid near the tip")
+}
+
 // openStream dials a stream setting the default timeout if the context has no
 // deadline. The stream lifetime is tied to the context.
 func openStream(ctx context.Context, t TransportClient, defaultTimeout time.Duration) (net.Conn, error) {
@@ -163,6 +237,11 @@ type (
 		// includes the parents and the transaction itself in an order valid
 		// for broadcasting.
 		V2TransactionSet(basis types.ChainIndex, txn types.V2Transaction) (types.ChainIndex, []types.V2Transaction, error)
+		// BestIndex returns the index of the block at the given height on the
+		// best chain.
+		BestIndex(height uint64) (types.ChainIndex, bool)
+		// State returns the consensus state for the given block ID.
+		State(types.BlockID) (consensus.State, bool)
 	}
 
 	// A ContractSigner is a minimal interface for contract signing.
@@ -421,6 +500,9 @@ func rpcRefreshContract(ctx context.Context, t TransportClient, tp TxPool, signe
 		Resolution: &renewal,
 	}}
 	signer.SignV2Inputs(&renewalTxn, toSign)
+	if err := validateHostInputs(tp, cs.Index, req.Basis, renewalTxn, len(req.RenterInputs)); err != nil {
+		return RPCRefreshContractResult{}, clientErr("invalid host inputs", err)
+	}
 	// sign the renewal
 	renewalSigHash := cs.RenewalSigHash(renewal)
 	renewal.RenterSignature = signer.SignHash(renewalSigHash)
@@ -1205,6 +1287,9 @@ func RPCFormContract(ctx context.Context, t TransportClient, tp TxPool, signer F
 
 	// sign the renter inputs after the host inputs have been added
 	signer.SignV2Inputs(&formationTxn, toSign)
+	if err := validateHostInputs(tp, cs.Index, req.Basis, formationTxn, len(renterSiacoinElements)); err != nil {
+		return RPCFormContractResult{}, clientErr("invalid host inputs", err)
+	}
 	formationSigHash := cs.ContractSigHash(fc)
 	fc.RenterSignature = signer.SignHash(formationSigHash)
 
@@ -1342,6 +1427,9 @@ func RPCRenewContract(ctx context.Context, t TransportClient, tp TxPool, signer 
 		Resolution: &renewal,
 	}}
 	signer.SignV2Inputs(&renewalTxn, toSign)
+	if err := validateHostInputs(tp, cs.Index, req.Basis, renewalTxn, len(req.RenterInputs)); err != nil {
+		return RPCRenewContractResult{}, clientErr("invalid host inputs", err)
+	}
 	// sign the renewal
 	renewalSigHash := cs.RenewalSigHash(renewal)
 	renewal.RenterSignature = signer.SignHash(renewalSigHash)

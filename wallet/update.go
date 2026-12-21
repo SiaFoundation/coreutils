@@ -224,28 +224,12 @@ func appliedEvents(cau chain.ApplyUpdate, walletAddress types.Address) (events [
 		fce := fced.V2FileContractElement.Move()
 
 		_, missed := fced.Resolution.(*types.V2FileContractExpiration)
-		if fce.V2FileContract.HostOutput.Address == walletAddress {
-			outputID := fce.ID.V2HostOutputID()
+		for _, outputID := range []types.SiacoinOutputID{fce.ID.V2HostOutputID(), fce.ID.V2RenterOutputID()} {
 			sce, ok := siacoinElements[outputID]
 			if !ok {
 				panic("missing siacoin element")
-			}
-
-			addEvent(types.Hash256(outputID), EventTypeV2ContractResolution, EventV2ContractResolution{
-				Resolution: types.V2FileContractResolution{
-					Parent:     fce.Copy(),
-					Resolution: fced.Resolution,
-				},
-				SiacoinElement: sce.Copy(),
-				Missed:         missed,
-			}, sce.MaturityHeight)
-		}
-
-		if fce.V2FileContract.RenterOutput.Address == walletAddress {
-			outputID := fce.ID.V2RenterOutputID()
-			sce, ok := siacoinElements[outputID]
-			if !ok {
-				panic("missing siacoin element")
+			} else if sce.SiacoinOutput.Address != walletAddress {
+				continue
 			}
 
 			addEvent(types.Hash256(outputID), EventTypeV2ContractResolution, EventV2ContractResolution{

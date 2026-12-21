@@ -1,4 +1,4 @@
-module go.sia.tech/coreutils // v0.25.7
+module go.sia.tech/coreutils // v0.25.8
 
 go 1.26.0
 
