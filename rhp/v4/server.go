@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -108,6 +109,9 @@ type (
 		// V2FileContractElement returns the contract state element for the given
 		// contract ID.
 		V2FileContractElement(types.FileContractID) (types.ChainIndex, types.V2FileContractElement, error)
+		// V2ContractPayoutExists returns true if a renewed or unresolved
+		// contract with the given renter key and total payout exists.
+		V2ContractPayoutExists(renterKey types.PublicKey, payout types.Currency) (bool, error)
 
 		// AccountBalance returns the balance of an account.
 		AccountBalance(rhp4.Account) (types.Currency, error)
@@ -156,8 +160,38 @@ type (
 		sectors    Sectors
 		contractor Contractor
 		settings   Settings
+
+		renterLocksMu sync.Mutex
+		renterLocks   map[types.PublicKey]*renterLock
+	}
+
+	renterLock struct {
+		mu   sync.Mutex
+		refs int
 	}
 )
+
+// lockRenter serializes contract creation per renter key.
+func (s *Server) lockRenter(pk types.PublicKey) func() {
+	s.renterLocksMu.Lock()
+	l, ok := s.renterLocks[pk]
+	if !ok {
+		l = &renterLock{}
+		s.renterLocks[pk] = l
+	}
+	l.refs++
+	s.renterLocksMu.Unlock()
+
+	l.mu.Lock()
+	return sync.OnceFunc(func() {
+		l.mu.Unlock()
+		s.renterLocksMu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(s.renterLocks, pk)
+		}
+		s.renterLocksMu.Unlock()
+	})
+}
 
 func (s *Server) lockContractForRevision(contractID types.FileContractID) (RevisionState, func(), error) {
 	rs, unlock, err := s.contractor.LockV2Contract(contractID)
@@ -736,6 +770,22 @@ func (s *Server) handleRPCAccountBalance(stream net.Conn) error {
 	})
 }
 
+// lockUniquePayout locks the renter and rejects a duplicate payout, since
+// renewal signatures don't commit to the parent. Call before signing; unlock
+// after the contract is added.
+func (s *Server) lockUniquePayout(fc types.V2FileContract) (func(), error) {
+	unlock := s.lockRenter(fc.RenterPublicKey)
+	exists, err := s.contractor.V2ContractPayoutExists(fc.RenterPublicKey, fc.RenterOutput.Value.Add(fc.HostOutput.Value))
+	if err != nil {
+		unlock()
+		return nil, fmt.Errorf("failed to check contract payout: %w", err)
+	} else if exists {
+		unlock()
+		return nil, ErrDuplicatePayout
+	}
+	return unlock, nil
+}
+
 func (s *Server) handleRPCFormContract(stream net.Conn) error {
 	var req rhp4.RPCFormContractRequest
 	if err := rhp4.ReadRequest(stream, &req); err != nil {
@@ -846,6 +896,12 @@ func (s *Server) handleRPCFormContract(stream net.Conn) error {
 		formationTxn.SiacoinInputs[i].SatisfiedPolicy = policy
 	}
 
+	unlockRenter, err := s.lockUniquePayout(formationTxn.FileContracts[0])
+	if err != nil {
+		return err
+	}
+	defer unlockRenter()
+
 	// add our signature to the contract
 	formationTxn.FileContracts[0].HostSignature = s.hostKey.SignHash(formationSigHash)
 
@@ -876,6 +932,7 @@ func (s *Server) handleRPCFormContract(stream net.Conn) error {
 		return fmt.Errorf("failed to broadcast transaction set: %w", err)
 	}
 	broadcast = true // set broadcast so the UTXOs will not be released if the renter happens to disconnect before receiving the last response
+	unlockRenter()
 
 	// send the finalized transaction set to the renter
 	return rhp4.WriteResponse(stream, &rhp4.RPCFormContractThirdResponse{
@@ -1026,6 +1083,12 @@ func (s *Server) handleRPCRefreshContract(stream net.Conn, partial bool) error {
 		return fmt.Errorf("failed to validate renter renewal signature: %w", rhp4.ErrInvalidSignature)
 	}
 	renewal.RenterSignature = renterSigResp.RenterRenewalSignature
+	unlockRenter, err := s.lockUniquePayout(renewal.NewContract)
+	if err != nil {
+		return err
+	}
+	defer unlockRenter()
+
 	renewal.HostSignature = s.hostKey.SignHash(renewalSigHash)
 
 	contractSigHash := cs.ContractSigHash(renewal.NewContract)
@@ -1067,6 +1130,7 @@ func (s *Server) handleRPCRefreshContract(stream net.Conn, partial bool) error {
 		return fmt.Errorf("failed to broadcast transaction set: %w", err)
 	}
 	broadcast = true // set broadcast so the UTXOs will not be released if the renter happens to disconnect before receiving the last response
+	unlockRenter()
 
 	// send the finalized transaction set to the renter
 	return rhp4.WriteResponse(stream, &rhp4.RPCRefreshContractThirdResponse{
@@ -1216,6 +1280,12 @@ func (s *Server) handleRPCRenewContract(stream net.Conn) error {
 		return fmt.Errorf("failed to validate renewal signature: %w", rhp4.ErrInvalidSignature)
 	}
 	renewal.RenterSignature = renterSigResp.RenterRenewalSignature
+	unlockRenter, err := s.lockUniquePayout(renewal.NewContract)
+	if err != nil {
+		return err
+	}
+	defer unlockRenter()
+
 	renewal.HostSignature = s.hostKey.SignHash(renewalSigHash)
 
 	contractSighash := cs.ContractSigHash(renewal.NewContract)
@@ -1257,6 +1327,7 @@ func (s *Server) handleRPCRenewContract(stream net.Conn) error {
 		return fmt.Errorf("failed to broadcast transaction set: %w", err)
 	}
 	broadcast = true // set broadcast so the UTXOs will not be released if the renter happens to disconnect before receiving the last response
+	unlockRenter()
 
 	// send the finalized transaction set to the renter
 	return rhp4.WriteResponse(stream, &rhp4.RPCRenewContractThirdResponse{
@@ -1467,6 +1538,8 @@ func NewServer(pk types.PrivateKey, cm ChainManager, contracts Contractor, walle
 		sectors:    sectors,
 		contractor: contracts,
 		settings:   settings,
+
+		renterLocks: make(map[types.PublicKey]*renterLock),
 	}
 	for _, opt := range opts {
 		opt(s)

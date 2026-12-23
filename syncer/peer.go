@@ -163,8 +163,7 @@ func (p *Peer) SendTransactions(index types.ChainIndex, txnHashes []types.Hash25
 	return r.Transactions, r.V2Transactions, err
 }
 
-// SendCheckpoint requests a checkpoint from the peer. The checkpoint is
-// validated.
+// SendCheckpoint requests a checkpoint from the peer.
 func (p *Peer) SendCheckpoint(index types.ChainIndex, n *consensus.Network, timeout time.Duration) (consensus.State, types.Block, error) {
 	r := &gateway.RPCSendCheckpoint{Index: index}
 	err := p.callRPC(r, timeout)

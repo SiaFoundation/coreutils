@@ -103,6 +103,7 @@ type EphemeralContractor struct {
 	contracts        map[types.FileContractID]types.V2FileContract
 	roots            map[types.FileContractID][]types.Hash256
 	locks            map[types.FileContractID]bool
+	resolved         map[types.FileContractID]bool
 
 	accounts map[proto4.Account]types.Currency
 	pools    map[proto4.Account]types.Currency
@@ -168,6 +169,21 @@ func (ec *EphemeralContractor) LockV2Contract(contractID types.FileContractID) (
 			ec.locks[contractID] = false
 		})
 	}, nil
+}
+
+// V2ContractPayoutExists implements [rhp4.Contractor].
+func (ec *EphemeralContractor) V2ContractPayoutExists(renterKey types.PublicKey, payout types.Currency) (bool, error) {
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	for id, fc := range ec.contracts {
+		_, renewed := ec.contracts[id.V2RenewalID()]
+		if !renewed && ec.resolved[id] {
+			continue
+		} else if fc.RenterPublicKey == renterKey && fc.RenterOutput.Value.Add(fc.HostOutput.Value).Equals(payout) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // AddV2Contract adds a new contract to the host.
@@ -471,6 +487,7 @@ func (ec *EphemeralContractor) UpdateChainState(reverted []chain.RevertUpdate, a
 			case fced.Created:
 				delete(ec.contractElements, fced.V2FileContractElement.ID)
 			case fced.Resolution != nil:
+				delete(ec.resolved, fced.V2FileContractElement.ID)
 				ec.contractElements[fced.V2FileContractElement.ID] = fced.V2FileContractElement.Copy()
 			case fced.Revision != nil:
 				fced.V2FileContractElement.V2FileContract = *fced.Revision
@@ -493,6 +510,7 @@ func (ec *EphemeralContractor) UpdateChainState(reverted []chain.RevertUpdate, a
 			case fced.Created:
 				ec.contractElements[fced.V2FileContractElement.ID] = fced.V2FileContractElement.Copy()
 			case fced.Resolution != nil:
+				ec.resolved[fced.V2FileContractElement.ID] = true
 				delete(ec.contractElements, fced.V2FileContractElement.ID)
 			case fced.Revision != nil:
 				fced.V2FileContractElement.V2FileContract = *fced.Revision
@@ -590,6 +608,7 @@ func NewEphemeralContractor(cm *chain.Manager) *EphemeralContractor {
 	ec := &EphemeralContractor{
 		contractElements: make(map[types.FileContractID]types.V2FileContractElement),
 		contracts:        make(map[types.FileContractID]types.V2FileContract),
+		resolved:         make(map[types.FileContractID]bool),
 		roots:            make(map[types.FileContractID][]types.Hash256),
 		locks:            make(map[types.FileContractID]bool),
 		accounts:         make(map[proto4.Account]types.Currency),
