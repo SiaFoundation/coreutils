@@ -83,7 +83,11 @@ func newTestSyncerWithStore(t testing.TB, ps syncer.PeerStore, opts ...syncer.Op
 		t.Fatal(err)
 	}
 	cm := chain.NewManager(store)
+	return newTestSyncerWithManager(t, cm, ps, genesis.ID(), opts...), cm
+}
 
+func newTestSyncerWithManager(t testing.TB, cm syncer.ChainManager, ps syncer.PeerStore, genesisID types.BlockID, opts ...syncer.Option) *syncer.Syncer {
+	t.Helper()
 	l, err := net.Listen("tcp", ":0")
 	if err != nil {
 		t.Fatal(err)
@@ -94,12 +98,12 @@ func newTestSyncerWithStore(t testing.TB, ps syncer.PeerStore, opts ...syncer.Op
 
 	opts = append([]syncer.Option{syncer.WithSyncInterval(100 * time.Millisecond)}, opts...)
 	s := syncer.New(l, cm, ps, gateway.Header{
-		GenesisID:  genesis.ID(),
+		GenesisID:  genesisID,
 		UniqueID:   gateway.GenerateUniqueID(),
 		NetAddress: l.Addr().String(),
 	}, opts...)
 	go s.Run()
-	return s, cm
+	return s
 }
 
 func TestSyncer(t *testing.T) {
@@ -270,11 +274,10 @@ func TestInstantSync(t *testing.T) {
 	s, cm := newTestSyncer(t, syncer.WithLogger(log.Named("syncer")))
 	defer s.Close()
 
-	// mine a few blocks above v2 hardfork height
-	testutil.MineBlocks(t, cm, types.VoidAddress, int(n.HardforkV2.AllowHeight+10))
-
-	// instant sync to 5 blocks below the tip
-	index, ok := cm.BestIndex(cm.Tip().Height - 5)
+	// The full node's history jumps from 71 to 135 blocks behind its tip.
+	// Put the checkpoint in that gap so every history probe misses it.
+	testutil.MineBlocks(t, cm, types.VoidAddress, int(n.HardforkV2.AllowHeight+110))
+	index, ok := cm.BestIndex(cm.Tip().Height - 105)
 	if !ok {
 		t.Fatal("failed to get index")
 	}
@@ -305,30 +308,59 @@ func TestInstantSync(t *testing.T) {
 	}
 
 	// sync to tip
-	l, err := net.Listen("tcp", ":0")
+	s2 := newTestSyncerWithManager(t, cm2, testutil.NewEphemeralPeerStore(), genesis.ID())
+	defer s2.Close()
+	p, err := s2.Connect(t.Context(), s.Addr())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
-	s2 := syncer.New(l, cm2, testutil.NewEphemeralPeerStore(), gateway.Header{
-		GenesisID:  genesis.ID(),
-		UniqueID:   gateway.GenerateUniqueID(),
-		NetAddress: l.Addr().String(),
-	}, syncer.WithSyncInterval(100*time.Millisecond))
-	defer s2.Close()
-	if _, err := s2.Connect(context.Background(), s.Addr()); err != nil {
+	waitForTip(t, cm2, cm.Tip(), "checkpoint node did not catch up")
+	if err := p.Err(); err != nil {
+		t.Fatalf("lost the original connection while catching up: %v", err)
+	}
+}
+
+func TestSyncWithCheckpointPeer(t *testing.T) {
+	// Only the full node can serve the first part of the chain, and only
+	// the checkpoint node can serve the rest.
+	n, genesis := testutil.Network()
+	full, src := newQuietClient(t, zap.NewNop())
+	testutil.MineBlocks(t, src, types.VoidAddress, int(n.HardforkV2.RequireHeight+10))
+	b, _ := src.Block(src.Tip().ID)
+	cs, _ := src.State(b.ParentID)
+	store, err := chain.NewDBStoreAtCheckpoint(chain.NewMemDB(), cs, b, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	go s2.Run()
-	for range 100 {
-		if cm.Tip() == cm2.Tip() {
-			break
+	partial := chain.NewManager(store)
+	testutil.MineBlocks(t, partial, types.VoidAddress, 10)
+	checkpoint := newTestSyncerWithManager(t, partial, testutil.NewEphemeralPeerStore(), genesis.ID(), syncer.WithPeerDiscoveryInterval(time.Hour))
+	defer checkpoint.Close()
+
+	client, cm := newTestSyncer(t, syncer.WithPeerDiscoveryInterval(time.Hour))
+	defer client.Close()
+	p, err := client.Connect(t.Context(), checkpoint.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Older peers need at least one successful probe to stay connected.
+	if headers, _, remaining, err := p.SendHeaders(cm.TipState(), 1, time.Second); err != nil {
+		t.Fatal(err)
+	} else if len(headers) != 0 || remaining != partial.Tip().Height {
+		t.Fatalf("unexpected genesis response: %d headers, %d remaining", len(headers), remaining)
+	}
+	// Let the initial walk finish before making the early blocks available.
+	for start := time.Now(); !p.Synced(); time.Sleep(10 * time.Millisecond) {
+		if err := p.Err(); err != nil {
+			t.Fatal(err)
+		} else if time.Since(start) > 5*time.Second {
+			t.Fatal("initial header walk did not finish")
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
-	if cm.Tip() != cm2.Tip() {
-		t.Fatalf("tips are not equal: %v != %v", cm.Tip(), cm2.Tip())
+	if _, err := client.Connect(t.Context(), full.Addr()); err != nil {
+		t.Fatal(err)
 	}
+	waitForTip(t, cm, partial.Tip(), "failed to resume from checkpoint peer")
 }
 
 func TestSendHeaders(t *testing.T) {

@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -832,6 +832,10 @@ const (
 )
 
 var (
+	// A peer syncing from a checkpoint may have none of the indices in our
+	// sparse history, even when we're on the same chain.
+	errNoCommonHistory = errors.New("no common history")
+
 	// errWalkAbandoned wraps the reasons a walk stops without a verdict; the
 	// peer stays eligible and is retried next tick
 	errWalkAbandoned = errors.New("header walk abandoned")
@@ -870,10 +874,16 @@ func (s *Syncer) walkPeerChain(p *Peer, hist [32]types.BlockID, ts consensus.Sta
 			return peerChain{}, errors.New("missing state for history")
 		}
 		headers, tip, remaining, err := sendHeaders(fork)
-		if err != nil && strings.Contains(err.Error(), "EOF") {
+		if errors.Is(err, io.EOF) {
+			if fork.Index.Height == 0 {
+				break // the rest of the history just repeats genesis
+			}
 			continue // probably "index is not on our best chain"
 		} else if err != nil {
 			return peerChain{}, err
+		} else if fork.Index.Height == 0 && len(headers) == 0 && remaining > 0 {
+			// The peer knows genesis but can't serve headers from it.
+			return peerChain{}, errNoCommonHistory
 		}
 		pc, cs := peerChain{fork: fork}, fork
 		for {
@@ -895,14 +905,14 @@ func (s *Syncer) walkPeerChain(p *Peer, hist [32]types.BlockID, ts consensus.Sta
 			}
 			cs = tip
 			if headers, tip, remaining, err = sendHeaders(cs); err != nil {
-				if strings.Contains(err.Error(), "EOF") {
+				if errors.Is(err, io.EOF) {
 					return peerChain{}, errPeerReorg
 				}
 				return peerChain{}, err
 			}
 		}
 	}
-	return peerChain{}, errors.New("no common history")
+	return peerChain{}, errNoCommonHistory
 }
 
 // syncChain downloads the blocks of the chain pc describes, returning how much
@@ -927,7 +937,7 @@ func (s *Syncer) syncChain(ctx context.Context, p *Peer, pc peerChain) (peerChai
 	cs := pc.fork
 	for _, want := range pc.batchTips {
 		headers, tip, remaining, err := p.SendHeaders(cs, s.config.MaxSendHeaders, s.config.SendHeadersTimeout)
-		if err != nil && strings.Contains(err.Error(), "EOF") {
+		if errors.Is(err, io.EOF) {
 			return synced, errPeerReorg
 		} else if err != nil {
 			return synced, fmt.Errorf("%w: %w", errPeerHeaders, err)
@@ -955,10 +965,18 @@ func (s *Syncer) syncLoop(ctx context.Context) error {
 		}
 
 		// fetch headers from each unsynced peer
+		hist, err := s.cm.History()
+		if err != nil {
+			return err // generally fatal
+		}
 		s.mu.Lock()
 		var peers []*Peer
 		for _, p := range s.peers {
+			if p.noCommonHistoryAt != (types.BlockID{}) && p.noCommonHistoryAt != hist[0] {
+				p.setSynced(false)
+			}
 			if p.Err() == nil && !p.Synced() {
+				p.noCommonHistoryAt = types.BlockID{}
 				peers = append(peers, p)
 			}
 		}
@@ -969,10 +987,6 @@ func (s *Syncer) syncLoop(ctx context.Context) error {
 			err   error
 		}
 		respChan := make(chan resp, len(peers))
-		hist, err := s.cm.History()
-		if err != nil {
-			return err // generally fatal
-		}
 		tipState := s.cm.TipState()
 		for _, p := range peers {
 			go func(p *Peer) {
@@ -983,7 +997,12 @@ func (s *Syncer) syncLoop(ctx context.Context) error {
 		// sync each set of headers as they arrive
 		seen := make(map[types.BlockID]bool)
 		for range peers {
-			if r := <-respChan; errors.Is(r.err, errWalkAbandoned) {
+			if r := <-respChan; errors.Is(r.err, errNoCommonHistory) {
+				// They may still be downloading from us. Wait until our tip
+				// changes or they relay a new block before probing again.
+				r.peer.noCommonHistoryAt = hist[0]
+				r.peer.setSynced(true)
+			} else if errors.Is(r.err, errWalkAbandoned) {
 				s.log.Debug("abandoned header walk", zap.Stringer("peer", r.peer), zap.Error(r.err))
 			} else if r.err != nil {
 				r.peer.setErr(r.err)

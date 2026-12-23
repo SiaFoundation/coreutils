@@ -24,6 +24,9 @@ type Peer struct {
 	mu       sync.Mutex
 	synced   bool
 	err      error
+
+	// Our tip at the last unsuccessful history probe. Only used by syncLoop.
+	noCommonHistoryAt types.BlockID
 }
 
 // String implements fmt.Stringer.
@@ -141,7 +144,9 @@ func (p *Peer) DiscoverIP(timeout time.Duration) (string, error) {
 
 // SendHeaders requests up to n headers from p, starting from the supplied
 // index, which must be on the peer's best chain. It also returns the state
-// after applying them and the number of headers the peer still has.
+// after applying them and the number of headers the peer still has. A peer
+// that started from a checkpoint may report headers remaining but return
+// no headers when asked to start from genesis.
 func (p *Peer) SendHeaders(cs consensus.State, maxHeaders uint64, timeout time.Duration) ([]types.BlockHeader, consensus.State, uint64, error) {
 	r := &gateway.RPCSendHeaders{Index: cs.Index, Max: maxHeaders}
 	err := p.callRPC(r, timeout)
@@ -275,6 +280,15 @@ func (s *Syncer) handleRPC(id types.Specifier, stream *gateway.Stream, origin *P
 		err := stream.ReadRequest(r)
 		if err != nil {
 			return err
+		}
+		// The handshake establishes that we share genesis, even if we
+		// started from a checkpoint. Older peers disconnect if every
+		// history probe fails, so answer the genesis probe explicitly.
+		if r.Index.Height == 0 && r.Index.ID == s.header.GenesisID {
+			if _, ok := s.cm.State(r.Index.ID); !ok {
+				r.Remaining = s.cm.Tip().Height
+				return stream.WriteResponse(r)
+			}
 		}
 		if r.Max > s.config.MaxSendHeaders {
 			r.Max = s.config.MaxSendHeaders
