@@ -51,6 +51,10 @@ var (
 	ErrInvalidRoot = errors.New("invalid root")
 	// ErrInvalidProof is returned when an RPC returns an invalid Merkle proof.
 	ErrInvalidProof = errors.New("invalid proof")
+	// ErrDuplicatePayout is returned by the host when a new contract's total
+	// payout matches one of the renter's renewed or unresolved contracts.
+	// Adjust the allowance or collateral and retry.
+	ErrDuplicatePayout = rhp4.NewRPCError(rhp4.ErrorCodeBadRequest, "contract payout matches an existing contract")
 )
 
 var zeros = zeroReader{}

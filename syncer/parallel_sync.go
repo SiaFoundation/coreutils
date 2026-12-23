@@ -58,6 +58,9 @@ func (s *Syncer) parallelSync(ctx context.Context, cs consensus.State, headers [
 			cs, b, err := p.SendCheckpoint(req.base, cs.Network, s.config.SendBlockTimeout)
 			if err != nil {
 				return Resp{req: req, peer: p, err: err}
+			} else if err := consensus.ValidateBlock(cs, b, consensus.V1BlockSupplement{}); err != nil {
+				s.ban(p, fmt.Errorf("sent invalid checkpoint %v: %w", req.base, err))
+				return Resp{req: req, peer: p, err: err}
 			}
 			cs, _ = consensus.ApplyBlock(cs, b, consensus.V1BlockSupplement{}, time.Time{})
 			blocks, _, err := p.SendV2Blocks(ctx, []types.BlockID{cs.Index.ID}, req.numBlocks, s.config.SendBlocksTimeout)

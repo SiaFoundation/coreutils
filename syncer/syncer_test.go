@@ -1187,3 +1187,73 @@ func TestMaxInboundPeersConcurrent(t *testing.T) {
 		t.Fatalf("expected %d peers, got %d", maxInbound, n)
 	}
 }
+
+func TestParallelSyncInvalidCheckpoint(t *testing.T) {
+	n, genesis := testutil.V2Network()
+
+	newSyncer := func(cm *chain.Manager, interval time.Duration) *syncer.Syncer {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := syncer.New(l, cm, testutil.NewEphemeralPeerStore(), gateway.Header{
+			GenesisID:  genesis.ID(),
+			UniqueID:   gateway.GenerateUniqueID(),
+			NetAddress: l.Addr().String(),
+		}, syncer.WithSyncInterval(interval))
+		t.Cleanup(func() {
+			s.Close()
+			l.Close()
+		})
+		go s.Run()
+		return s
+	}
+
+	store, err := chain.NewDBStore(chain.NewMemDB(), n, genesis, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm := chain.NewManager(store)
+	testutil.MineBlocks(t, cm, types.VoidAddress, 5)
+	parent := cm.TipState()
+	testutil.MineBlocks(t, cm, types.VoidAddress, 1)
+	tip := cm.Tip()
+
+	// inflate the tip's miner payout, which doesn't change its ID
+	b, _ := cm.Block(tip.ID)
+	b.MinerPayouts = []types.SiacoinOutput{{
+		Address: b.MinerPayouts[0].Address,
+		Value:   b.MinerPayouts[0].Value.Mul64(1000),
+	}}
+	if b.ID() != tip.ID {
+		t.Fatal("expected block ID to be unchanged")
+	}
+
+	// mine a heavier chain on top of the inflated block
+	badStore, err := chain.NewDBStoreAtCheckpoint(chain.NewMemDB(), parent, b, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badCM := chain.NewManager(badStore)
+	testutil.MineBlocks(t, badCM, types.VoidAddress, 10)
+
+	s := newSyncer(cm, 100*time.Millisecond)
+	badSyncer := newSyncer(badCM, time.Hour) // don't sync from the victim
+	p, err := s.Connect(context.Background(), badSyncer.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// the peer should be banned without its chain being adopted
+	for range 100 {
+		if p.Err() != nil || cm.Tip() != tip {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if cm.Tip() != tip {
+		t.Fatalf("adopted invalid chain: expected tip %v, got %v", tip, cm.Tip())
+	} else if !errors.Is(p.Err(), syncer.ErrPeerBanned) {
+		t.Fatalf("expected peer to be banned, got %v", p.Err())
+	}
+}

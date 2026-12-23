@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,6 +44,14 @@ func (b *blockingSettingsReporter) RHP4Settings() proto4.HostSettings {
 
 func (b *blockingSettingsReporter) Unblock() {
 	close(b.blockChan)
+}
+
+var hastingsNonce atomic.Uint64
+
+// uniqueHastings returns a unique amount to keep contract payouts distinct,
+// since hosts reject contracts with a payout matching an existing one.
+func uniqueHastings() types.Currency {
+	return types.NewCurrency64(hastingsNonce.Add(1))
 }
 
 type fundAndSign struct {
@@ -399,7 +408,7 @@ func TestFormContract(t *testing.T) {
 		result, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 			RenterPublicKey: renterKey.PublicKey(),
 			RenterAddress:   renterWallet.Address(),
-			Allowance:       renterAllowance,
+			Allowance:       renterAllowance.Add(uniqueHastings()),
 			Collateral:      hostCollateral,
 			ProofHeight:     cm.Tip().Height + 50,
 		})
@@ -632,6 +641,128 @@ func TestFormContractBasis(t *testing.T) {
 	})
 }
 
+func TestFormContractDuplicatePayout(t *testing.T) {
+	n, genesis := testutil.V2Network()
+	hostKey, renterKey := types.GeneratePrivateKey(), types.GeneratePrivateKey()
+
+	cm, w := startTestNode(t, n, genesis)
+	mineAndSync(t, cm, w.Address(), int(n.MaturityDelay+20), w)
+	renterWallet := startFundedWallet(t, n, cm, w)
+
+	sr := testutil.NewEphemeralSettingsReporter()
+	sr.Update(proto4.HostSettings{
+		Release:             "test",
+		AcceptingContracts:  true,
+		WalletAddress:       w.Address(),
+		MaxCollateral:       types.Siacoins(10000),
+		MaxContractDuration: 1000,
+		RemainingStorage:    100 * proto4.SectorSize,
+		TotalStorage:        100 * proto4.SectorSize,
+		Prices: proto4.HostPrices{
+			ContractPrice: types.Siacoins(1).Div64(5),
+			Collateral:    types.NewCurrency64(200),
+		},
+	})
+	c := testutil.NewEphemeralContractor(cm)
+	transport := testRenterHostPairSiaMux(t, hostKey, cm, w, c, sr, testutil.NewEphemeralSectorStore(), zap.NewNop())
+
+	settings, err := rhp4.RPCSettings(context.Background(), transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	formContract := func(allowance types.Currency) (rhp4.RPCFormContractResult, error) {
+		return rhp4.RPCFormContract(context.Background(), transport, cm, &fundAndSign{renterWallet, renterKey}, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
+			RenterPublicKey: renterKey.PublicKey(),
+			RenterAddress:   renterWallet.Address(),
+			Allowance:       allowance,
+			Collateral:      types.Siacoins(200),
+			ProofHeight:     cm.Tip().Height + 20,
+		})
+	}
+	mustForm := func(allowance types.Currency) rhp4.RPCFormContractResult {
+		t.Helper()
+		result, err := formContract(allowance)
+		if err != nil {
+			t.Fatal(err)
+		} else if _, err := cm.AddV2PoolTransactions(result.FormationSet.Basis, result.FormationSet.Transactions); err != nil {
+			t.Fatal(err)
+		}
+		mineAndSync(t, cm, types.VoidAddress, 1, w, renterWallet, c)
+		return result
+	}
+
+	allowance := types.Siacoins(100)
+	result := mustForm(allowance)
+
+	// same payout as an unresolved contract
+	if _, err := formContract(allowance); !errors.Is(err, rhp4.ErrDuplicatePayout) {
+		t.Fatalf("expected duplicate payout error, got %v", err)
+	}
+
+	// an empty contract renews to allowance + collateral + contract price,
+	// same as formation
+	other := mustForm(allowance.Add(types.NewCurrency64(1)))
+	fs := &fundAndSign{renterWallet, renterKey}
+	_, err = rhp4.RPCRenewContract(context.Background(), transport, cm, fs, cm.TipState(), settings.Prices, settings.WalletAddress, other.Contract.Revision, proto4.RPCRenewContractParams{
+		ContractID:  other.Contract.ID,
+		Allowance:   allowance,
+		Collateral:  types.Siacoins(200),
+		ProofHeight: other.Contract.Revision.ProofHeight + 10,
+	})
+	if !errors.Is(err, rhp4.ErrDuplicatePayout) {
+		t.Fatalf("expected duplicate payout error on renew, got %v", err)
+	}
+	// a partial refresh also carries over the parent's contract price
+	_, err = rhp4.RPCRefreshContractPartialRollover(context.Background(), transport, cm, fs, cm.TipState(), settings.Prices, settings.WalletAddress, other.Contract.Revision, proto4.RPCRefreshContractParams{
+		ContractID: other.Contract.ID,
+		Allowance:  allowance.Sub(settings.Prices.ContractPrice),
+		Collateral: types.Siacoins(200),
+	})
+	if !errors.Is(err, rhp4.ErrDuplicatePayout) {
+		t.Fatalf("expected duplicate payout error on refresh, got %v", err)
+	}
+
+	// expired contracts still count until resolved
+	mineAndSync(t, cm, types.VoidAddress, int(result.Contract.Revision.ExpirationHeight-cm.Tip().Height), w, renterWallet, c)
+	if _, err := formContract(allowance); !errors.Is(err, rhp4.ErrDuplicatePayout) {
+		t.Fatalf("expected duplicate payout error, got %v", err)
+	}
+
+	// resolved contracts that weren't renewed don't count
+	_, fce, err := c.V2FileContractElement(result.Contract.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txn := types.V2Transaction{
+		FileContractResolutions: []types.V2FileContractResolution{{Parent: fce, Resolution: &types.V2FileContractExpiration{}}},
+	}
+	if _, err := cm.AddV2PoolTransactions(cm.Tip(), []types.V2Transaction{txn}); err != nil {
+		t.Fatal(err)
+	}
+	mineAndSync(t, cm, types.VoidAddress, 1, w, renterWallet, c)
+
+	// concurrent formations with the same payout: only one may succeed
+	errs := make(chan error, 5)
+	for range cap(errs) {
+		go func() {
+			_, err := formContract(allowance)
+			errs <- err
+		}()
+	}
+	var succeeded int
+	for range cap(errs) {
+		if err := <-errs; err == nil {
+			succeeded++
+		} else if !errors.Is(err, rhp4.ErrDuplicatePayout) {
+			t.Fatal(err)
+		}
+	}
+	if succeeded != 1 {
+		t.Fatalf("expected 1 successful formation, got %d", succeeded)
+	}
+}
+
 func TestRPCRefreshPartialRollover(t *testing.T) {
 	n, genesis := testutil.V2Network()
 	hostKey, renterKey := types.GeneratePrivateKey(), types.GeneratePrivateKey()
@@ -725,7 +856,7 @@ func TestRPCRefreshPartialRollover(t *testing.T) {
 		result, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 			RenterPublicKey: renterKey.PublicKey(),
 			RenterAddress:   renterWallet.Address(),
-			Allowance:       renterAllowance,
+			Allowance:       renterAllowance.Add(uniqueHastings()),
 			Collateral:      hostCollateral,
 			ProofHeight:     cm.Tip().Height + 50,
 		})
@@ -1081,7 +1212,7 @@ func TestRPCRefreshFullRollover(t *testing.T) {
 		result, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 			RenterPublicKey: renterKey.PublicKey(),
 			RenterAddress:   renterWallet.Address(),
-			Allowance:       renterAllowance,
+			Allowance:       renterAllowance.Add(uniqueHastings()),
 			Collateral:      hostCollateral,
 			ProofHeight:     cm.Tip().Height + 50,
 		})
@@ -1302,7 +1433,7 @@ func TestRPCStaleBasis(t *testing.T) {
 		result, err := rhp4.RPCFormContract(context.Background(), transport, cm, signer, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 			RenterPublicKey: renterKey.PublicKey(),
 			RenterAddress:   w.Address(),
-			Allowance:       types.Siacoins(100),
+			Allowance:       types.Siacoins(100).Add(uniqueHastings()),
 			Collateral:      types.Siacoins(200),
 			ProofHeight:     cm.Tip().Height + 500,
 		})
@@ -1321,7 +1452,7 @@ func TestRPCStaleBasis(t *testing.T) {
 		revision := formContract(t, signer)
 		if _, err := rhp4.RPCRefreshContractPartialRollover(context.Background(), transport, cm, staleSigner(t), cm.TipState(), settings.Prices, settings.WalletAddress, revision.Revision, proto4.RPCRefreshContractParams{
 			ContractID: revision.ID,
-			Allowance:  types.Siacoins(150),
+			Allowance:  types.Siacoins(150).Add(uniqueHastings()),
 			Collateral: types.Siacoins(300),
 		}); err != nil {
 			t.Fatal(err)
@@ -1333,7 +1464,7 @@ func TestRPCStaleBasis(t *testing.T) {
 		revision := formContract(t, signer)
 		if _, err := rhp4.RPCRenewContract(context.Background(), transport, cm, staleSigner(t), cm.TipState(), settings.Prices, settings.WalletAddress, revision.Revision, proto4.RPCRenewContractParams{
 			ContractID:  revision.ID,
-			Allowance:   types.Siacoins(150),
+			Allowance:   types.Siacoins(150).Add(uniqueHastings()),
 			Collateral:  types.Siacoins(300),
 			ProofHeight: revision.Revision.ProofHeight + 10,
 		}); err != nil {
@@ -1385,7 +1516,7 @@ func TestRPCRenew(t *testing.T) {
 		result, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 			RenterPublicKey: renterKey.PublicKey(),
 			RenterAddress:   renterWallet.Address(),
-			Allowance:       renterAllowance,
+			Allowance:       renterAllowance.Add(uniqueHastings()),
 			Collateral:      hostCollateral,
 			ProofHeight:     cm.Tip().Height + 50,
 		})
@@ -1471,7 +1602,7 @@ func TestRPCRenew(t *testing.T) {
 		// renew the contract
 		renewResult, err := rhp4.RPCRenewContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, settings.WalletAddress, revision.Revision, proto4.RPCRenewContractParams{
 			ContractID:  revision.ID,
-			Allowance:   types.Siacoins(150),
+			Allowance:   types.Siacoins(150).Add(uniqueHastings()),
 			Collateral:  types.Siacoins(300),
 			ProofHeight: revision.Revision.ProofHeight + 10,
 		})
@@ -1509,7 +1640,7 @@ func TestRPCRenew(t *testing.T) {
 		// renew the contract
 		renewResult, err := rhp4.RPCRenewContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, settings.WalletAddress, revision.Revision, proto4.RPCRenewContractParams{
 			ContractID:  revision.ID,
-			Allowance:   types.Siacoins(50),
+			Allowance:   types.Siacoins(50).Add(uniqueHastings()),
 			Collateral:  types.Siacoins(100),
 			ProofHeight: revision.Revision.ProofHeight + 10,
 		})
@@ -1547,7 +1678,7 @@ func TestRPCRenew(t *testing.T) {
 		// renew the contract
 		renewResult, err := rhp4.RPCRenewContract(context.Background(), transport, cm, fundAndSign, cm.TipState(), settings.Prices, settings.WalletAddress, revision.Revision, proto4.RPCRenewContractParams{
 			ContractID:  revision.ID,
-			Allowance:   types.Siacoins(150),
+			Allowance:   types.Siacoins(150).Add(uniqueHastings()),
 			Collateral:  types.Siacoins(300),
 			ProofHeight: revision.Revision.ProofHeight + 10,
 		})
@@ -3243,7 +3374,7 @@ func TestFreeSectorsSwapConsistency(t *testing.T) {
 			formResult, err := rhp4.RPCFormContract(context.Background(), transport, cm, fundAndSign, cs, settings.Prices, hostKey.PublicKey(), settings.WalletAddress, proto4.RPCFormContractParams{
 				RenterPublicKey: renterKey.PublicKey(),
 				RenterAddress:   renterWallet.Address(),
-				Allowance:       types.Siacoins(100),
+				Allowance:       types.Siacoins(100).Add(uniqueHastings()),
 				Collateral:      types.Siacoins(200),
 				ProofHeight:     cm.Tip().Height + 50,
 			})
