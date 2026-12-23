@@ -1,3 +1,9 @@
+## 0.25.9 (2026-12-23)
+
+### Fixes
+
+- Ban peers that send an invalid checkpoint during syncing.
+
 ## 0.25.8 (2026-12-21)
 
 ### Fixes
